@@ -90,6 +90,7 @@ from app.models.team import (
     Team,
     TeamInvite,
     TeamMember,
+    TeamShare,
     TeamVisibilityRule,
 )
 
@@ -174,6 +175,7 @@ __all__ = [
     "Team",
     "TeamInvite",
     "TeamMember",
+    "TeamShare",
     "TeamVisibilityRule",
     # Payments & Orders
     "Payment",

@@ -48,6 +48,8 @@ class TeamInviteService:
                 detail="Solo se pueden crear invitaciones en teams activos",
             )
 
+        TeamService.require_same_account(db, team, creator)
+
         if payload.invited_role == TeamRole.OWNER and actor_role != TeamRole.OWNER:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -62,6 +64,7 @@ class TeamInviteService:
             invited_role=payload.invited_role.value,
             token_hash=token_hash,
             expires_at=payload.expires_at,
+            membership_expires_at=payload.membership_expires_at,
             max_uses=payload.max_uses,
             used_count=0,
             is_active=True,
@@ -162,6 +165,11 @@ class TeamInviteService:
         invite = TeamInviteService._find_valid_invite_by_token(db, plain_token)
         team = TeamService.get_team_or_404(db, invite.team_id)
 
+        # La invitación es la única puerta de entrada a un team y queda atada
+        # a la cuenta (marca) del team: el token no sirve fuera de ella aunque
+        # se filtre o se reenvíe.
+        TeamService.require_same_account(db, team, user)
+
         existing = TeamService.get_user_membership(db, team.id, user.id)
         if existing:
             raise HTTPException(
@@ -176,6 +184,9 @@ class TeamInviteService:
             role=invite.invited_role,
             invited_by_user_id=invite.created_by_user_id,
             joined_at=now,
+            # El reloj del miembro nace del de la invitación y desde aquí es
+            # independiente: mover uno no mueve el otro.
+            expires_at=invite.membership_expires_at,
             member_metadata={},
         )
         db.add(member)

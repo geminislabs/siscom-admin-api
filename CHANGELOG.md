@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Con migración.** La cabeza pasa de `047_politica_de_versiones` a
+`048_team_shares_y_vigencias` (aditiva: dos columnas nulas y una tabla nueva, sin backfill).
+
+**Rollback.** Basta redesplegar la imagen anterior, porque el código viejo ignora las columnas y
+la tabla nuevas. Para revertir también el esquema, corre `alembic downgrade
+047_politica_de_versiones` **antes** de desplegar el tag anterior. Eso borra
+`team.team_shares` y las caducidades de las membresías.
+
+### Removed
+
+- `POST /api/v1/teams/{team_id}/members` (NEXUS-S2-01). Ahora responde `405`. Quitarlo rompe el
+  contrato: quien lo usaba debe pasar a `POST /teams/{id}/invites` y luego a
+  `POST /team-invites/{token}/accept`. La invitación queda como la única forma de entrar a un team.
+  También se retiran `TeamService.add_member`, el schema `TeamMemberCreate` y el evento
+  `TEAM_MEMBER_ADDED`. Desde ahora toda alta emite `TEAM_MEMBER_JOINED`.
+
+### Security
+
+- Aislamiento de tenant en Teams (NEXUS-S2-01). `TeamService.require_same_account` compara la
+  cuenta de la organización activa del usuario con `team.account_id` y responde
+  `403 TENANT_MISMATCH` si no coinciden. Se aplica a:
+  - aceptar una invitación (no la consume);
+  - crear una invitación;
+  - todas las operaciones OWNER/ADMIN, que pasan por `require_role_in_tenant`: estado del team,
+    invitaciones, roles y reglas de visibilidad;
+  - eliminar el team.
+
+  A un miembro de otra cuenta que ya existía antes del cambio no se le pueden dar permisos
+  (`PATCH` responde `403`); solo se le puede remover.
+
+### Added
+
+- Fuentes compartidas por miembro (NEXUS-S2-02): `GET /teams/{id}/shares`,
+  `POST /teams/{id}/members/{member_id}/shares` y `PATCH /teams/{id}/shares/{share_id}`, sobre la
+  tabla `team.team_shares`. Un share puede ser `vehicle` o `none`, pasa por los estados
+  `active`, `paused` y `revoked` (este último es terminal) y tiene su propia vigencia.
+- Vigencia de la membresía: `invites.membership_expires_at` se copia a `members.expires_at` al
+  aceptar, y luego se ajusta con `PATCH /members/{id}` (`expires_at` / `clear_expires_at`).
+
 ## [1.69.0] - 2026-11-14
 
 **Sin migraciones.** La cabeza sigue en `047_politica_de_versiones`.

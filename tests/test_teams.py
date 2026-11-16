@@ -293,59 +293,47 @@ def test_list_members(
     assert data[0]["role"] == "OWNER"
 
 
-def test_add_member(
+def _join_via_invite(client, team_id: str, user, owner) -> str:
+    """Une a `user` al team por el único camino que existe: una invitación
+    creada por `owner` y aceptada por `user`. Devuelve el member_id."""
+    from app.api.deps import get_current_user_full
+
+    future = (utcnow() + timedelta(days=7)).isoformat()
+    invite = client.post(
+        f"/api/v1/teams/{team_id}/invites",
+        json={
+            "invite_method": "LINK",
+            "invited_role": "MEMBER",
+            "expires_at": future,
+            "max_uses": 1,
+        },
+    ).json()["data"]
+
+    app.dependency_overrides[get_current_user_full] = lambda: user
+    try:
+        res = client.post(f"/api/v1/invites/{invite['token']}/accept")
+        assert res.status_code == status.HTTP_201_CREATED
+    finally:
+        app.dependency_overrides[get_current_user_full] = lambda: owner
+    return res.json()["data"]["member_id"]
+
+
+def test_alta_directa_de_miembro_ya_no_existe(
     authenticated_client,
     test_organization_data,
     db_session,
-    test_user_data,
     mock_kafka_producer,
 ):
-    """Test agregar un miembro a un team."""
+    """POST /teams/{id}/members se eliminó: solo se entra por invitación."""
+    from app.models.team import TeamMember
     from app.models.user import User
 
     new_user = User(
         id=uuid4(),
         default_organization_id=test_organization_data.id,
-        cognito_sub="new-user-sub",
-        email="newuser@test.com",
-        full_name="New User",
-    )
-    db_session.add(new_user)
-    db_session.commit()
-    db_session.refresh(new_user)
-
-    res = authenticated_client.post(
-        "/api/v1/teams", json={"name": "Test", "type": "FAMILY"}
-    )
-    team_id = res.json()["data"]["id"]
-
-    response = authenticated_client.post(
-        f"/api/v1/teams/{team_id}/members",
-        json={"user_id": str(new_user.id), "role": "MEMBER"},
-    )
-    assert response.status_code == status.HTTP_201_CREATED
-
-    data = response.json()["data"]
-    assert data["user_id"] == str(new_user.id)
-    assert data["role"] == "MEMBER"
-
-
-def test_add_member_duplicate_fails(
-    authenticated_client,
-    test_organization_data,
-    db_session,
-    test_user_data,
-    mock_kafka_producer,
-):
-    """Test agregar el mismo usuario dos veces falla."""
-    from app.models.user import User
-
-    new_user = User(
-        id=uuid4(),
-        default_organization_id=test_organization_data.id,
-        cognito_sub="dup-user-sub",
-        email="dup@test.com",
-        full_name="Dup User",
+        cognito_sub="direct-add-sub",
+        email="directadd@test.com",
+        full_name="Direct Add",
     )
     db_session.add(new_user)
     db_session.commit()
@@ -355,64 +343,24 @@ def test_add_member_duplicate_fails(
     )
     team_id = res.json()["data"]["id"]
 
-    authenticated_client.post(
-        f"/api/v1/teams/{team_id}/members",
-        json={"user_id": str(new_user.id), "role": "MEMBER"},
-    )
     response = authenticated_client.post(
         f"/api/v1/teams/{team_id}/members",
         json={"user_id": str(new_user.id), "role": "MEMBER"},
     )
-    assert response.status_code == status.HTTP_409_CONFLICT
-
-
-def test_add_member_de_otra_cuenta_falla(
-    authenticated_client,
-    test_organization_data,
-    db_session,
-    test_user_data,
-    mock_kafka_producer,
-):
-    """Un ADMIN/OWNER no puede agregar a un usuario de otra cuenta — antes
-    del fix, cualquier users.id existente pasaba sin validar a qué cuenta
-    pertenece."""
-    from app.models.account import Account
-    from app.models.organization import Organization
-    from app.models.user import User
-
-    other_account = Account(id=uuid4(), name="Otra Cuenta", status="ACTIVE")
-    db_session.add(other_account)
-    db_session.commit()
-
-    other_org = Organization(
-        id=uuid4(),
-        account_id=other_account.id,
-        name="Otra Organización",
-        status="ACTIVE",
+    assert response.status_code == status.HTTP_405_METHOD_NOT_ALLOWED
+    assert (
+        db_session.query(TeamMember)
+        .filter(TeamMember.team_id == team_id, TeamMember.user_id == new_user.id)
+        .first()
+        is None
     )
-    db_session.add(other_org)
-    db_session.commit()
 
-    outsider = User(
-        id=uuid4(),
-        default_organization_id=other_org.id,
-        cognito_sub="outsider-sub",
-        email="outsider@otra-cuenta.com",
-        full_name="Outsider",
-    )
-    db_session.add(outsider)
-    db_session.commit()
 
-    res = authenticated_client.post(
-        "/api/v1/teams", json={"name": "Test", "type": "FAMILY"}
-    )
-    team_id = res.json()["data"]["id"]
-
-    response = authenticated_client.post(
-        f"/api/v1/teams/{team_id}/members",
-        json={"user_id": str(outsider.id), "role": "MEMBER"},
-    )
-    assert response.status_code == status.HTTP_404_NOT_FOUND
+def test_alta_directa_no_esta_en_openapi(client):
+    paths = client.get("/openapi.json").json()["paths"]
+    members = paths.get("/api/v1/teams/{team_id}/members", {})
+    assert "post" not in members
+    assert "get" in members
 
 
 def test_update_member_role(
@@ -440,11 +388,9 @@ def test_update_member_role(
     )
     team_id = res.json()["data"]["id"]
 
-    member_res = authenticated_client.post(
-        f"/api/v1/teams/{team_id}/members",
-        json={"user_id": str(new_user.id), "role": "MEMBER"},
+    member_id = _join_via_invite(
+        authenticated_client, team_id, new_user, test_user_data
     )
-    member_id = member_res.json()["data"]["id"]
 
     response = authenticated_client.patch(
         f"/api/v1/teams/{team_id}/members/{member_id}",
@@ -501,11 +447,9 @@ def test_remove_member(
     )
     team_id = res.json()["data"]["id"]
 
-    member_res = authenticated_client.post(
-        f"/api/v1/teams/{team_id}/members",
-        json={"user_id": str(new_user.id), "role": "MEMBER"},
+    member_id = _join_via_invite(
+        authenticated_client, team_id, new_user, test_user_data
     )
-    member_id = member_res.json()["data"]["id"]
 
     response = authenticated_client.delete(
         f"/api/v1/teams/{team_id}/members/{member_id}"

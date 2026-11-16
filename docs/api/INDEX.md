@@ -223,7 +223,6 @@ Gestión de teams, miembros, invitaciones, reglas de visibilidad, emergencias y 
 - `POST /api/v1/teams/{team_id}/expire` - Expirar team
 - `DELETE /api/v1/teams/{team_id}` - Eliminar team lógico
 - `GET /api/v1/teams/{team_id}/members` - Listar miembros
-- `POST /api/v1/teams/{team_id}/members` - Agregar miembro
 - `PATCH /api/v1/teams/{team_id}/members/{member_id}` - Actualizar miembro
 - `DELETE /api/v1/teams/{team_id}/members/{member_id}` - Remover miembro
 - `GET /api/v1/teams/{team_id}/me` - Ver permisos del usuario en el team
@@ -603,7 +602,6 @@ POST   /api/v1/teams/{team_id}/expire
 DELETE /api/v1/teams/{team_id}
 GET    /api/v1/teams/{team_id}/me
 GET    /api/v1/teams/{team_id}/members
-POST   /api/v1/teams/{team_id}/members
 PATCH  /api/v1/teams/{team_id}/members/{member_id}
 DELETE /api/v1/teams/{team_id}/members/{member_id}
 GET    /api/v1/teams/{team_id}/visibility-rules
