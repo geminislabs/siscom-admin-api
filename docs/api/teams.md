@@ -224,27 +224,22 @@ Response:
 como `null` — los clientes no deben asumir que hay nombre, y **nunca** deben mostrar el
 `user_id` como sustituto. El endpoint no expone el email del miembro.
 
-Este mismo objeto es el que devuelven `POST /members` y `PATCH /members/{member_id}`.
+Este mismo objeto es el que devuelve `PATCH /members/{member_id}`.
 
-### POST /api/v1/teams/{team_id}/members
+### ~~POST /api/v1/teams/{team_id}/members~~ (eliminado)
 
-Permiso: `OWNER` o `ADMIN`.
+Eliminado en NEXUS-S2-01: responde `405`. **La única forma de entrar a un team es
+una invitación** (`POST /teams/{team_id}/invites` → `POST /invites/{token}/accept`),
+que la persona invitada redime con su propia sesión.
 
-Request:
+### Aislamiento de tenant
 
-```json
-{
-  "user_id": "uuid",
-  "role": "MEMBER",
-  "metadata": {}
-}
-```
-
-Reglas:
-
-- Team debe estar `ACTIVE`.
-- `ADMIN` no puede crear `OWNER`.
-- `user_id` debe existir y no estar ya en el team.
+Un team pertenece a una cuenta (marca, `team.account_id`). Toda operación de gestión
+(`OWNER`/`ADMIN`: invitaciones, roles, reglas de visibilidad, estado del team) y toda
+aceptación de invitación exigen que la organización activa del usuario pertenezca a
+esa misma cuenta. Si no, `403` con `detail: "TENANT_MISMATCH"`. Un miembro de otra
+cuenta (dato previo a este cambio) no puede recibir permisos (`PATCH` → `403`); solo
+puede ser removido.
 
 ### PATCH /api/v1/teams/{team_id}/members/{member_id}
 
@@ -252,8 +247,11 @@ Permiso: `OWNER` o `ADMIN`.
 
 Reglas:
 
+- El miembro destino debe ser de la misma cuenta que el team (`403 TENANT_MISMATCH`).
 - `ADMIN` no puede promover/degradar `OWNER`.
 - No se puede degradar al ultimo `OWNER`.
+- `expires_at` (futura) mueve la vigencia de la membresía; `clear_expires_at: true` la
+  quita. No toca la invitación de origen. `ADMIN` no puede cambiar la de un `OWNER`.
 
 ### DELETE /api/v1/teams/{team_id}/members/{member_id}
 
@@ -266,6 +264,52 @@ Reglas:
 ### GET /api/v1/teams/{team_id}/me
 
 Retorna rol y permisos efectivos del usuario dentro del team.
+
+## Shares (fuentes compartidas)
+
+Qué comparte cada miembro con el team (NEXUS-S2-02, tabla `team.team_shares`,
+migración `048_team_shares_y_vigencias`).
+
+| Campo | Valores |
+| ----- | ------- |
+| `source_type` | `vehicle` (exige `unit_id`) \| `none` (sin `unit_id`) |
+| `status` | `active` \| `paused` \| `revoked` (terminal) |
+| `expires_at` | vigencia del compartir, `null` = sin caducidad |
+
+La respuesta incluye además `membership_expires_at` (vigencia del miembro) y
+`effective_expires_at` = la menor de ambas. Una fuente solo llega al team si está
+`active`, es `vehicle` y `effective_expires_at` no ha pasado.
+
+### GET /api/v1/teams/{team_id}/shares
+
+Permiso: cualquier miembro, desde la cuenta del team. Filtros: `member_id`, `status`.
+
+### POST /api/v1/teams/{team_id}/members/{member_id}/shares
+
+Solo el propio miembro (`403 SHARE_REQUIRES_SELF`). Team `ACTIVE`.
+
+```json
+{ "source_type": "vehicle", "unit_id": "uuid", "expires_at": "2027-01-01T00:00:00Z" }
+```
+
+- `vehicle`: quien comparte debe ser `owner` (maestro) de la organización dueña de la
+  unidad (`403 VEHICLE_SHARE_REQUIRES_ORG_OWNER`); tener la unidad asignada no basta.
+  Una unidad inexistente o de otra cuenta responde igual: `404`.
+- Un mismo vehículo (o un `none`) no revocado solo una vez por miembro (`409
+  SHARE_ALREADY_EXISTS`).
+
+### PATCH /api/v1/teams/{team_id}/shares/{share_id}
+
+```json
+{ "status": "paused", "expires_at": "2027-01-01T00:00:00Z", "clear_expires_at": false }
+```
+
+- Quien comparte: cualquier cambio. Reactivar (`active`) un vehículo repite la
+  verificación de dueño.
+- `OWNER`/`ADMIN` del team: solo `paused` o `revoked`, sin tocar la vigencia
+  (`403 SHARE_MODERATION_ONLY`).
+- Sobre un share `revoked`: `409 SHARE_REVOKED`. Para compartir otra unidad, revocar y
+  crear uno nuevo.
 
 ## Visibility Rules
 
@@ -337,6 +381,7 @@ Request:
   "invited_role": "MEMBER",
   "expires_at": "2027-01-01T00:00:00Z",
   "max_uses": 1,
+  "membership_expires_at": "2027-06-01T00:00:00Z",
   "metadata": {}
 }
 ```
@@ -345,7 +390,9 @@ Reglas:
 
 - Team debe estar `ACTIVE`.
 - `ADMIN` no puede invitar como `OWNER`.
-- `expires_at` debe ser futura.
+- `expires_at` debe ser futura: es la vigencia del **token**.
+- `membership_expires_at` (opcional, futura) es la vigencia de la **membresía** que
+  concede; se copia a `members.expires_at` al aceptar. Relojes independientes.
 
 Response incluye `token` (solo una vez) e `invite_url`.
 
@@ -390,9 +437,11 @@ Flujo transaccional:
 
 1. Valida token hash y vigencia.
 2. Valida team `ACTIVE`.
-3. Inserta miembro con `invited_role`.
-4. Incrementa `used_count`.
-5. Si alcanza `max_uses`, desactiva invite.
+3. Valida que el usuario sea de la misma cuenta que el team; si no, `403
+   TENANT_MISMATCH` sin consumir la invitación.
+4. Inserta miembro con `invited_role`.
+5. Incrementa `used_count`.
+6. Si alcanza `max_uses`, desactiva invite.
 
 ## Emergency Events
 
@@ -456,7 +505,7 @@ Eventos emitidos por la implementacion actual:
 - `TEAM_ACTIVATED`
 - `TEAM_EXPIRED`
 - `TEAM_DELETED`
-- `TEAM_MEMBER_ADDED`
+- `TEAM_MEMBER_JOINED` (al aceptar una invitación; ya no hay alta directa)
 - `TEAM_MEMBER_UPDATED`
 - `TEAM_MEMBER_REMOVED`
 - `VISIBILITY_RULE_CREATED`
@@ -467,6 +516,8 @@ Eventos emitidos por la implementacion actual:
 - `TEAM_INVITE_CREATED`
 - `TEAM_INVITE_REVOKED`
 - `TEAM_INVITE_ACCEPTED`
+- `TEAM_SHARE_CREATED`
+- `TEAM_SHARE_UPDATED`
 - `EMERGENCY_STARTED`
 - `EMERGENCY_RESOLVED`
 - `EMERGENCY_CANCELLED`

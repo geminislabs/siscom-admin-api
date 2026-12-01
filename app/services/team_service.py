@@ -16,7 +16,6 @@ from app.models.user import User
 from app.schemas.team import (
     AccessMode,
     TeamCreate,
-    TeamMemberCreate,
     TeamMemberUpdate,
     TeamRole,
     TeamStatus,
@@ -39,6 +38,9 @@ ROLE_HIERARCHY = {
 }
 
 ADMIN_OR_OWNER_ROLES = {TeamRole.OWNER, TeamRole.ADMIN}
+
+# Código de error estable para cualquier intento de cruzar cuentas (marcas).
+TENANT_MISMATCH = "TENANT_MISMATCH"
 
 
 def _get_role_level(role: TeamRole) -> int:
@@ -243,6 +245,30 @@ class TeamService:
         return member
 
     @staticmethod
+    def require_same_account(db: Session, team: Team, user: User) -> None:
+        """Aislamiento de tenant: el usuario debe operar desde la misma cuenta
+        comercial (marca) dueña del team. Se resuelve con la organización
+        activa del usuario, así que cambiar de organización a una de otra
+        cuenta también corta el acceso de gestión."""
+        if TeamService.resolve_account_id(db, user.organization_id) != team.account_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=TENANT_MISMATCH,
+            )
+
+    @staticmethod
+    def require_role_in_tenant(
+        db: Session, team_id: UUID, user: User, allowed_roles: set[TeamRole]
+    ) -> TeamMember:
+        """require_role + aislamiento de tenant. Toda operación de gestión
+        (invitaciones, roles, reglas de visibilidad, estado del team) pasa
+        por aquí."""
+        member = TeamService.require_role(db, team_id, user.id, allowed_roles)
+        team = TeamService.get_team_or_404(db, team_id)
+        TeamService.require_same_account(db, team, user)
+        return member
+
+    @staticmethod
     def list_user_teams(
         db: Session,
         user_id: UUID,
@@ -400,59 +426,6 @@ class TeamService:
         return org.account_id if org else organization_id
 
     @staticmethod
-    def add_member(
-        db: Session,
-        team: Team,
-        payload: TeamMemberCreate,
-        inviter: User,
-        actor_role: TeamRole,
-    ) -> TeamMember:
-        if team.status != TeamStatus.ACTIVE.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Solo se pueden agregar miembros a teams activos",
-            )
-
-        target_user = db.query(User).filter(User.id == payload.user_id).first()
-        if not target_user or (
-            TeamService.resolve_account_id(db, target_user.organization_id)
-            != team.account_id
-        ):
-            # Mismo 404 en los dos casos: que el usuario no exista o que sea
-            # de otra cuenta no debe distinguirse desde afuera — si no, el
-            # código de respuesta sirve para enumerar cuentas ajenas.
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Usuario no encontrado",
-            )
-
-        existing = TeamService.get_user_membership(db, team.id, payload.user_id)
-        if existing:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="El usuario ya es miembro del team",
-            )
-
-        if payload.role == TeamRole.OWNER and actor_role != TeamRole.OWNER:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Solo un OWNER puede agregar otro OWNER",
-            )
-
-        member = TeamMember(
-            team_id=team.id,
-            user_id=payload.user_id,
-            role=payload.role.value,
-            invited_by_user_id=inviter.id,
-            joined_at=utcnow(),
-            member_metadata=payload.metadata,
-        )
-        db.add(member)
-        db.commit()
-        db.refresh(member)
-        return member
-
-    @staticmethod
     def update_member(
         db: Session,
         member: TeamMember,
@@ -493,6 +466,14 @@ class TeamService:
 
         if payload.metadata is not None:
             member.member_metadata = payload.metadata
+
+        if payload.expires_at is not None or payload.clear_expires_at:
+            if actor_role == TeamRole.ADMIN and target_role == TeamRole.OWNER:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Un ADMIN no puede modificar a un OWNER",
+                )
+            member.expires_at = None if payload.clear_expires_at else payload.expires_at
 
         db.commit()
         db.refresh(member)

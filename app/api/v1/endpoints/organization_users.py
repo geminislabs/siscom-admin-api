@@ -276,8 +276,7 @@ def add_user_to_organization(
     # organización. Antes aceptaba cualquier users.id del sistema — un admin
     # podía agregar a alguien de otra cuenta, sin ninguna comprobación de
     # tenancy en el camino. Mismo 404 en los dos casos (no existe / es de
-    # otra cuenta), para no convertir la respuesta en un oráculo — mismo
-    # patrón que TeamService.add_member.
+    # otra cuenta), para no convertir la respuesta en un oráculo.
     target_user = db.query(User).filter(User.id == data.user_id).first()
     if not target_user:
         raise HTTPException(
