@@ -420,8 +420,10 @@ class TeamShareUpdate(BaseModel):
 class TeamShareOut(BaseModel):
     """Un compartir, con su vigencia efectiva.
 
-    `effective_expires_at` es la menor entre la vigencia del compartir y la de
-    la membresía; `is_effective` dice si hoy el team recibe esta fuente.
+    `effective_expires_at` es la menor entre la vigencia del team, la de la
+    membresía y la del compartir (reloj de tres niveles); `remaining_seconds`
+    es lo que le queda (`None` sin límite, `0` si ya venció) e `is_effective`
+    dice si hoy el team recibe esta fuente.
     """
 
     id: UUID
@@ -434,6 +436,7 @@ class TeamShareOut(BaseModel):
     expires_at: Optional[datetime] = None
     membership_expires_at: Optional[datetime] = None
     effective_expires_at: Optional[datetime] = None
+    remaining_seconds: Optional[int] = None
     is_effective: bool
     created_at: datetime
     updated_at: datetime

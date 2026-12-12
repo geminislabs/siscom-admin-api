@@ -24,7 +24,7 @@ from app.schemas.team import (
     VisibilityRuleCreate,
     VisibilityRuleUpdate,
 )
-from app.utils.datetime import utcnow
+from app.utils.datetime import is_within, utcnow
 
 ROLE_HIERARCHY = {
     TeamRole.OWNER: 100,
@@ -41,6 +41,7 @@ ADMIN_OR_OWNER_ROLES = {TeamRole.OWNER, TeamRole.ADMIN}
 
 # Código de error estable para cualquier intento de cruzar cuentas (marcas).
 TENANT_MISMATCH = "TENANT_MISMATCH"
+MEMBERSHIP_EXPIRED = "MEMBERSHIP_EXPIRED"
 
 
 def _get_role_level(role: TeamRole) -> int:
@@ -230,6 +231,12 @@ class TeamService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="No eres miembro de este team",
             )
+        # Reloj de la membresía (NEXUS-S3-02): vencida cuenta como no-miembro.
+        if not is_within(member.expires_at):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=MEMBERSHIP_EXPIRED,
+            )
         return member
 
     @staticmethod
@@ -366,7 +373,7 @@ class TeamService:
             )
 
         now = utcnow()
-        if team.expires_at and team.expires_at <= now and new_expires_at is None:
+        if not is_within(team.expires_at, now) and new_expires_at is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="El team ha expirado. Proporciona un nuevo expires_at",
@@ -389,7 +396,7 @@ class TeamService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Solo se pueden expirar teams activos",
             )
-        if team.expires_at is None or team.expires_at > now:
+        if team.expires_at is None or is_within(team.expires_at, now):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="El team aún no ha expirado",

@@ -56,7 +56,7 @@ from app.services.team_share_service import (
     effective_expires_at,
     is_effective,
 )
-from app.utils.datetime import utcnow
+from app.utils.datetime import remaining_seconds, utcnow
 
 router = APIRouter()
 
@@ -109,7 +109,10 @@ def _build_member_out(member: TeamMember, user: Optional[User] = None) -> TeamMe
     )
 
 
-def _build_share_out(share: TeamShare, member: TeamMember) -> TeamShareOut:
+def _build_share_out(team: Team, share: TeamShare, member: TeamMember) -> TeamShareOut:
+    # Un solo `now` para que `remaining_seconds` e `is_effective` no discrepen.
+    now = utcnow()
+    vence = effective_expires_at(team, member, share)
     return TeamShareOut(
         id=share.id,
         team_id=share.team_id,
@@ -120,8 +123,9 @@ def _build_share_out(share: TeamShare, member: TeamMember) -> TeamShareOut:
         status=share.status,
         expires_at=share.expires_at,
         membership_expires_at=member.expires_at,
-        effective_expires_at=effective_expires_at(share, member),
-        is_effective=is_effective(share, member),
+        effective_expires_at=vence,
+        remaining_seconds=remaining_seconds(vence, now),
+        is_effective=is_effective(team, member, share, now),
         created_at=share.created_at,
         updated_at=share.updated_at,
     )
@@ -490,7 +494,7 @@ def list_shares(
     TeamService.require_same_account(db, team, current_user)
 
     rows = TeamShareService.list_shares(db, team_id, member_id, share_status)
-    return DataResponse(data=[_build_share_out(s, m) for s, m in rows])
+    return DataResponse(data=[_build_share_out(team, s, m) for s, m in rows])
 
 
 @router.post(
@@ -520,7 +524,7 @@ def create_share(
         current_user.id,
         _share_event_payload(share),
     )
-    return DataResponse(data=_build_share_out(share, member))
+    return DataResponse(data=_build_share_out(team, share, member))
 
 
 @router.patch("/{team_id}/shares/{share_id}", response_model=DataResponse[TeamShareOut])
@@ -550,7 +554,7 @@ def update_share(
         current_user.id,
         _share_event_payload(share),
     )
-    return DataResponse(data=_build_share_out(share, member))
+    return DataResponse(data=_build_share_out(team, share, member))
 
 
 @router.get("/{team_id}/me", response_model=DataResponse[MyPermissionsOut])

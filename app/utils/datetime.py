@@ -38,6 +38,32 @@ def as_naive_utc(moment: Optional[datetime]) -> Optional[datetime]:
     return moment.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+def is_within(expires_at: Optional[datetime], now: Optional[datetime] = None) -> bool:
+    """
+    ¿Sigue vigente un reloj? ``None`` es «sin límite»; ``now >= expires_at``
+    ya no es vigente (el instante exacto de vencimiento cuenta como vencido).
+    Acepta valores naive y aware: compara en UTC naive.
+    """
+    if expires_at is None:
+        return True
+    return as_naive_utc(now if now is not None else utcnow()) < as_naive_utc(expires_at)
+
+
+def remaining_seconds(
+    expires_at: Optional[datetime], now: Optional[datetime] = None
+) -> Optional[int]:
+    """
+    Segundos enteros que le quedan a un reloj, nunca negativos. ``None`` si no
+    tiene límite; ``0`` si ya venció.
+    """
+    if expires_at is None:
+        return None
+    delta = as_naive_utc(expires_at) - as_naive_utc(
+        now if now is not None else utcnow()
+    )
+    return max(0, int(delta.total_seconds()))
+
+
 def add_days(base_date: Optional[datetime] = None, days: int = 0) -> datetime:
     """
     Agrega días a una fecha base.

@@ -45,6 +45,17 @@ la tabla nuevas. Para revertir también el esquema, corre `alembic downgrade
   `active`, `paused` y `revoked` (este último es terminal) y tiene su propia vigencia.
 - Vigencia de la membresía: `invites.membership_expires_at` se copia a `members.expires_at` al
   aceptar, y luego se ajusta con `PATCH /members/{id}` (`expires_at` / `clear_expires_at`).
+- Reloj de tres niveles en shares (NEXUS-S3-02): la vigencia efectiva es la menor entre
+  `teams.expires_at`, `members.expires_at` y `team_shares.expires_at` (`NULL` = sin límite;
+  `now >= expires_at` = vencido). `GET /teams/{id}/shares` agrega `remaining_seconds`
+  (`null` sin límite, `0` vencido). Una membresía vencida cuenta como no-miembro
+  (`403 MEMBERSHIP_EXPIRED`) y compartir en un team vencido responde `400 TEAM_EXPIRED`,
+  aunque el team siga en `ACTIVE`.
+
+### Fixed
+
+- `POST /teams/{id}/expire` y `/activate` respondían 500 con `expires_at` definido: comparaban
+  un `timestamptz` contra `utcnow()` naive.
 
 ## [1.69.0] - 2026-11-14
 
