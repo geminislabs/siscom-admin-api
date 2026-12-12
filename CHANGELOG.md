@@ -51,6 +51,14 @@ la tabla nuevas. Para revertir también el esquema, corre `alembic downgrade
   (`null` sin límite, `0` vencido). Una membresía vencida cuenta como no-miembro
   (`403 MEMBERSHIP_EXPIRED`) y compartir en un team vencido responde `400 TEAM_EXPIRED`,
   aunque el team siga en `ACTIVE`.
+- Unidades compartidas en el alcance del data token (NEXUS-S3-04): al emitir, el scope
+  (`dt:scope:<ref>:{dev,unit}`) incluye las unidades que **otros** miembros comparten hoy
+  con el usuario por sus teams, con `"access": "shared"` y como ventana `[desde, vence)`
+  (`desde` = el más tardío entre la creación del share y la entrada del viewer al team;
+  `vence` = la vigencia efectiva del reloj de tres niveles, evaluada en el instante de la
+  firma). Lo propio gana siempre: una unidad que el usuario ya ve conserva `access: full`
+  y su ventana. Lo que no es compartido se escribe byte a byte igual que antes (`access`
+  ausente equivale a `full`). Sin migración.
 
 ### Fixed
 

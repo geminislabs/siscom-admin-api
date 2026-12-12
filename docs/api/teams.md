@@ -306,6 +306,30 @@ Errores del reloj:
   team siga `ACTIVE` porque el job de expiración no ha corrido) responde `400` con
   `detail: "TEAM_EXPIRED"`.
 
+### Unidades compartidas en el data token (NEXUS-S3-04)
+
+Al emitir un data token (`POST /auth/data-token`), el alcance del usuario incluye
+las unidades que **otros** miembros le comparten hoy por sus teams. Una unidad entra
+si el team está `ACTIVE` y vigente, la membresía del viewer y la de quien comparte
+están vigentes, y el share es `active`, `vehicle` y `is_effective` en el instante de
+la firma. Lo que el viewer comparte él mismo no cuenta.
+
+En Valkey (`dt:scope:<ref>:{dev,unit}`) esas concesiones llevan `"access": "shared"`
+y la ventana `[desde, vence)`:
+
+- `desde` = el más tardío entre la creación del share y la entrada del viewer al team
+  (quien llega después no hereda el histórico anterior);
+- `vence` = la menor entre `effective_expires_at` y la vigencia de la membresía del
+  viewer (`null` si no hay límite).
+
+```json
+{"id":"222222222222222","windows":[{"from":"2026-11-06T12:00:00+00:00","to":"2026-11-21T12:00:00+00:00"}],"access":"shared"}
+```
+
+Lo propio gana siempre: una unidad que el usuario ya ve por derecho propio conserva
+`access: full` y su ventana. `access` ausente equivale a `full`, así que lo no
+compartido queda byte a byte igual que antes.
+
 ### GET /api/v1/teams/{team_id}/shares
 
 Permiso: cualquier miembro, desde la cuenta del team. Filtros: `member_id`, `status`.

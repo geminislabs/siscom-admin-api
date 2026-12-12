@@ -76,6 +76,12 @@ class ScopeSubject:
 
     organization_id: UUID
     user_id: Optional[UUID] = None
+    # Persona que mira, a efectos de lo que **otros** le comparten por teams
+    # (NEXUS-S3-04). Es independiente de `user_id`: un owner tiene sujeto de
+    # organización (sin `user_id`) y aun así recibe las unidades que le
+    # comparten. Sin `viewer_id` no se añade nada compartido; así una sesión de
+    # soporte, que construye el sujeto a mano, no hereda los teams de nadie.
+    viewer_id: Optional[UUID] = None
 
     @property
     def is_organization_wide(self) -> bool:
@@ -97,8 +103,10 @@ def subject_for_user(user: User) -> ScopeSubject:
     19/10/2026.
     """
     if user.is_active_organization_owner:
-        return ScopeSubject(organization_id=user.organization_id)
-    return ScopeSubject(organization_id=user.organization_id, user_id=user.id)
+        return ScopeSubject(organization_id=user.organization_id, viewer_id=user.id)
+    return ScopeSubject(
+        organization_id=user.organization_id, user_id=user.id, viewer_id=user.id
+    )
 
 
 def accessible_unit_ids(db: Session, subject: ScopeSubject) -> List[UUID]:
@@ -194,6 +202,10 @@ def _merge(windows: List[TimeWindow]) -> List[TimeWindow]:
     return merged
 
 
+ACCESS_FULL = "full"
+ACCESS_SHARED = "shared"
+
+
 @dataclass(frozen=True)
 class Grant:
     """
@@ -202,10 +214,15 @@ class Grant:
     La ventana viaja con la referencia porque el plano de datos no puede
     deducirla: hacerlo exigiría conocer el modelo de unidades y asignaciones,
     que es justo lo que no debe aprender.
+
+    `access` (contrato v1.4, `DATA_TOKEN_SHARED_UNITS.md`): `full` para lo
+    propio del sujeto; `shared` para lo que otro miembro comparte por un team,
+    que el plano de datos limita a telemetría.
     """
 
     internal_id: str
     windows: Tuple[TimeWindow, ...] = ()
+    access: str = ACCESS_FULL
 
     @property
     def is_live(self) -> bool:
@@ -225,8 +242,14 @@ class Grant:
         return [r for w in self.windows if (r := w.overlaps(frm, to)) is not None]
 
     def to_wire(self) -> dict:
-        """Forma que se materializa en Valkey y que lee el plano de datos."""
-        return {
+        """
+        Forma que se materializa en Valkey y que lee el plano de datos.
+
+        `access` solo se escribe cuando es `shared`: ausente equivale a `full`
+        en el contrato, y omitirlo deja byte a byte igual el valor de v1.3 para
+        todo lo que no es compartido.
+        """
+        wire = {
             "id": self.internal_id,
             "windows": [
                 {
@@ -236,6 +259,9 @@ class Grant:
                 for w in self.windows
             ],
         }
+        if self.access != ACCESS_FULL:
+            wire["access"] = self.access
+        return wire
 
 
 @dataclass(frozen=True)
@@ -293,7 +319,158 @@ def grant_windows(
     return {u: tuple(_merge(ventanas[u])) for u in unit_ids}
 
 
-def accessible_refs(db: Session, subject: ScopeSubject) -> AccessibleRefs:
+def shared_unit_windows(
+    db: Session,
+    viewer_id: UUID,
+    account_id: Optional[UUID],
+    now: Optional[datetime] = None,
+) -> Dict[UUID, Tuple[TimeWindow, ...]]:
+    """
+    Unidades que **otros** miembros comparten hoy con `viewer_id` por sus teams
+    (NEXUS-S3-04) → ventana del permiso.
+
+    Un compartir cuenta si, en este instante:
+
+    - el team es de `account_id` —la marca desde la que mira el viewer— y la
+      unidad compartida es de una organización de esa misma cuenta. Nada cruza
+      de marca (inv-92f86dc3): ni un miembro legado de otra marca recibe lo
+      del team, ni una unidad de otra marca entra por un share. Sin
+      `account_id` no entra nada;
+    - el team está `ACTIVE` y no ha pasado su `expires_at`;
+    - el viewer es miembro del team con membresía vigente;
+    - el share es `active`, de tipo `vehicle`, y su vigencia efectiva —la
+      menor entre team, membresía de quien comparte y share
+      (`team_share_service.effective_expires_at`)— no ha vencido;
+    - la unidad no está borrada.
+
+    Lo que el viewer comparte él mismo no cuenta: si es suyo, lo ve por
+    derecho propio, y si perdió ese derecho, compartirlo consigo mismo no puede
+    devolvérselo.
+
+    La ventana es `[desde, vence)`: `desde` es el más tardío entre la creación
+    del share y la entrada del viewer al team —quien llega después no hereda
+    el histórico anterior—, y `vence` la vigencia efectiva (abierta si no la
+    hay). No hay historial de pausas: un share reactivado cubre también el
+    tiempo que estuvo pausado.
+    """
+    from sqlalchemy.orm import aliased
+
+    from app.models.organization import Organization
+    from app.models.team import Team, TeamMember, TeamShare
+    from app.schemas.team import ShareSourceType, ShareStatus, TeamStatus
+    from app.services.team_share_service import effective_expires_at, is_effective
+    from app.utils.datetime import is_within
+
+    if account_id is None:
+        return {}
+
+    moment = now or datetime.now(timezone.utc)
+    viewer = aliased(TeamMember)
+    sharer = aliased(TeamMember)
+
+    rows = (
+        db.query(TeamShare, Team, sharer, viewer.joined_at, viewer.expires_at)
+        .join(Team, Team.id == TeamShare.team_id)
+        .join(sharer, sharer.id == TeamShare.member_id)
+        .join(viewer, viewer.team_id == TeamShare.team_id)
+        .join(Unit, Unit.id == TeamShare.unit_id)
+        .join(Organization, Organization.id == Unit.organization_id)
+        .filter(
+            viewer.user_id == viewer_id,
+            sharer.user_id != viewer_id,
+            Team.account_id == account_id,
+            Organization.account_id == Team.account_id,
+            Team.status == TeamStatus.ACTIVE.value,
+            TeamShare.status == ShareStatus.ACTIVE.value,
+            TeamShare.source_type == ShareSourceType.VEHICLE.value,
+            Unit.deleted_at.is_(None),
+        )
+        .all()
+    )
+
+    ventanas: Dict[UUID, List[TimeWindow]] = defaultdict(list)
+    for share, team, miembro, viewer_joined_at, vence_viewer in rows:
+        if not is_effective(team, miembro, share, moment):
+            continue
+        # La membresía del viewer tiene su propio reloj (NEXUS-S2-02).
+        if not is_within(vence_viewer, moment):
+            continue
+        candidatos = [
+            m
+            for m in (effective_expires_at(team, miembro, share), vence_viewer)
+            if m is not None
+        ]
+        fin = min((_aware(m) for m in candidatos), default=None)
+        inicios = [m for m in (_aware(share.created_at), _aware(viewer_joined_at)) if m]
+        inicio = max(inicios) if inicios else None
+        ventana = TimeWindow(start=inicio, end=fin)
+        if ventana.start is None or ventana.end is None or ventana.start < ventana.end:
+            ventanas[share.unit_id].append(ventana)
+
+    return {u: tuple(_merge(w)) for u, w in ventanas.items()}
+
+
+def _device_grants(
+    db: Session,
+    concesiones: Dict[UUID, Tuple[TimeWindow, ...]],
+    access: str,
+) -> Dict[UUID, Grant]:
+    """Dispositivos de esas unidades, con su ventana recortada a la concesión."""
+    if not concesiones:
+        return {}
+    rows = (
+        db.query(
+            Device.device_ref,
+            Device.device_id,
+            UnitDevice.unit_id,
+            UnitDevice.assigned_at,
+            UnitDevice.unassigned_at,
+        )
+        .join(UnitDevice, UnitDevice.device_id == Device.device_id)
+        .filter(UnitDevice.unit_id.in_(list(concesiones)))
+        .all()
+    )
+
+    por_ref: Dict[UUID, List[TimeWindow]] = defaultdict(list)
+    id_por_ref: Dict[UUID, str] = {}
+    for row in rows:
+        en_la_unidad = TimeWindow(
+            start=_aware(row.assigned_at), end=_aware(row.unassigned_at)
+        )
+        for concesion in concesiones[row.unit_id]:
+            recorte = en_la_unidad.intersect(concesion)
+            if recorte is not None:
+                por_ref[row.device_ref].append(recorte)
+        id_por_ref[row.device_ref] = row.device_id
+
+    return {
+        ref: Grant(
+            internal_id=id_por_ref[ref], windows=tuple(_merge(windows)), access=access
+        )
+        for ref, windows in por_ref.items()
+    }
+
+
+def _unit_grants(
+    db: Session,
+    concesiones: Dict[UUID, Tuple[TimeWindow, ...]],
+    access: str,
+) -> Dict[UUID, Grant]:
+    if not concesiones:
+        return {}
+    return {
+        row.unit_ref: Grant(
+            internal_id=str(row.id), windows=concesiones[row.id], access=access
+        )
+        for row in db.query(Unit.unit_ref, Unit.id)
+        .filter(Unit.id.in_(list(concesiones)))
+        .all()
+    }
+
+
+def accessible_refs(
+    db: Session, subject: ScopeSubject, now: Optional[datetime] = None
+) -> AccessibleRefs:
     """
     Alcance del sujeto, indexado por identificador **opaco** y con ventana.
 
@@ -317,50 +494,44 @@ def accessible_refs(db: Session, subject: ScopeSubject) -> AccessibleRefs:
     lo ocurrido mientras estuvo vigente, salvo `include_history` (migración
     046). Un sujeto de organización ve la unidad desde siempre.
 
+    COMPARTIDO (NEXUS-S3-04): con `subject.viewer_id`, se añaden las unidades
+    que otros miembros le comparten hoy por sus teams (`shared_unit_windows`),
+    con `access: shared` y la vigencia del permiso como ventana. Lo propio
+    **gana siempre**: una unidad o un dispositivo que el sujeto ya ve por
+    derecho propio conserva `access: full` y su ventana, y lo compartido no se
+    le suma — ni lo degrada a `shared` ni le ensancha la ventana.
+
     Que el `device_id` (el IMEI) figure como valor no contradice la migración de
     referencias: siscom-api ya tiene todos los IMEIs, sus tablas están indexadas
     por ellos. La referencia existe para que el IMEI no llegue al navegador ni a
     las URLs.
     """
     concesiones = grant_windows(db, subject)
-    if not concesiones:
-        return AccessibleRefs(units={}, devices={})
-    unit_ids = list(concesiones)
+    units = _unit_grants(db, concesiones, ACCESS_FULL)
+    devices = _device_grants(db, concesiones, ACCESS_FULL)
 
-    units = {
-        row.unit_ref: Grant(internal_id=str(row.id), windows=concesiones[row.id])
-        for row in db.query(Unit.unit_ref, Unit.id).filter(Unit.id.in_(unit_ids)).all()
-    }
+    if subject.viewer_id is not None:
+        from app.models.organization import Organization
 
-    rows = (
-        db.query(
-            Device.device_ref,
-            Device.device_id,
-            UnitDevice.unit_id,
-            UnitDevice.assigned_at,
-            UnitDevice.unassigned_at,
+        # La marca la fija la organización en la que actúa la sesión, igual
+        # que `TeamService.require_same_account`. Si no existe, no hay marca y
+        # no entra nada compartido.
+        account_id = (
+            db.query(Organization.account_id)
+            .filter(Organization.id == subject.organization_id)
+            .scalar()
         )
-        .join(UnitDevice, UnitDevice.device_id == Device.device_id)
-        .filter(UnitDevice.unit_id.in_(unit_ids))
-        .all()
-    )
-
-    por_ref: Dict[UUID, List[TimeWindow]] = defaultdict(list)
-    id_por_ref: Dict[UUID, str] = {}
-    for row in rows:
-        en_la_unidad = TimeWindow(
-            start=_aware(row.assigned_at), end=_aware(row.unassigned_at)
-        )
-        for concesion in concesiones[row.unit_id]:
-            recorte = en_la_unidad.intersect(concesion)
-            if recorte is not None:
-                por_ref[row.device_ref].append(recorte)
-        id_por_ref[row.device_ref] = row.device_id
-
-    devices = {
-        ref: Grant(internal_id=id_por_ref[ref], windows=tuple(_merge(windows)))
-        for ref, windows in por_ref.items()
-    }
+        compartidas = {
+            unit_id: ventanas
+            for unit_id, ventanas in shared_unit_windows(
+                db, subject.viewer_id, account_id, now
+            ).items()
+            if unit_id not in concesiones
+        }
+        for ref, grant in _unit_grants(db, compartidas, ACCESS_SHARED).items():
+            units.setdefault(ref, grant)
+        for ref, grant in _device_grants(db, compartidas, ACCESS_SHARED).items():
+            devices.setdefault(ref, grant)
 
     return AccessibleRefs(units=units, devices=devices)
 
