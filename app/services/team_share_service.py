@@ -35,8 +35,12 @@ from app.schemas.team import (
     TeamShareUpdate,
     TeamStatus,
 )
-from app.services.team_service import ADMIN_OR_OWNER_ROLES, TeamService
-from app.utils.datetime import as_naive_utc, utcnow
+from app.services.team_service import (
+    ADMIN_OR_OWNER_ROLES,
+    MEMBERSHIP_EXPIRED,
+    TeamService,
+)
+from app.utils.datetime import as_naive_utc, is_within, utcnow
 
 # Códigos de error estables para los clientes.
 SHARE_REQUIRES_SELF = "SHARE_REQUIRES_SELF"
@@ -44,26 +48,40 @@ VEHICLE_SHARE_REQUIRES_ORG_OWNER = "VEHICLE_SHARE_REQUIRES_ORG_OWNER"
 SHARE_ALREADY_EXISTS = "SHARE_ALREADY_EXISTS"
 SHARE_REVOKED = "SHARE_REVOKED"
 SHARE_MODERATION_ONLY = "SHARE_MODERATION_ONLY"
+TEAM_EXPIRED = "TEAM_EXPIRED"
 
 
-def effective_expires_at(share: TeamShare, member: TeamMember) -> Optional[datetime]:
-    """La menor entre la vigencia del compartir y la de la membresía.
+def effective_expires_at(
+    team: Team, member: TeamMember, share: TeamShare
+) -> Optional[datetime]:
+    """Reloj de tres niveles (NEXUS-S3-02): la vigencia efectiva de un
+    compartir es la menor entre la del team, la de la membresía y la del
+    propio share. `None` en cualquiera de ellos es «sin límite»; si los tres
+    son `None`, no hay caducidad.
 
-    Compara en UTC naive pero devuelve el valor original, para que la
-    respuesta tenga el mismo formato que `expires_at` y
-    `membership_expires_at`."""
-    candidatos = [m for m in (share.expires_at, member.expires_at) if m is not None]
+    Función pura: no consulta la base ni el reloj. Compara en UTC naive pero
+    devuelve el valor original, para que la respuesta conserve el formato de
+    `expires_at` y `membership_expires_at`."""
+    candidatos = [
+        m
+        for m in (team.expires_at, member.expires_at, share.expires_at)
+        if m is not None
+    ]
     return min(candidatos, key=as_naive_utc) if candidatos else None
 
 
-def is_effective(share: TeamShare, member: TeamMember) -> bool:
+def is_effective(
+    team: Team,
+    member: TeamMember,
+    share: TeamShare,
+    now: Optional[datetime] = None,
+) -> bool:
     """¿El team recibe hoy esta fuente?"""
     if share.status != ShareStatus.ACTIVE.value:
         return False
     if share.source_type != ShareSourceType.VEHICLE.value:
         return False
-    vence = as_naive_utc(effective_expires_at(share, member))
-    return vence is None or vence > utcnow()
+    return is_within(effective_expires_at(team, member, share), now)
 
 
 class TeamShareService:
@@ -137,6 +155,12 @@ class TeamShareService:
         payload: TeamShareCreate,
         actor: User,
     ) -> TeamShare:
+        # Reloj del team: vencido por estado o por `expires_at`, aunque el job
+        # de expiración todavía no haya pasado a `expired`.
+        if team.status == TeamStatus.EXPIRED.value or not is_within(team.expires_at):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=TEAM_EXPIRED
+            )
         if team.status != TeamStatus.ACTIVE.value:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -145,6 +169,11 @@ class TeamShareService:
         if member.user_id != actor.id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail=SHARE_REQUIRES_SELF
+            )
+        # Reloj de la membresía: vencida cuenta como no-miembro.
+        if not is_within(member.expires_at):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=MEMBERSHIP_EXPIRED
             )
 
         live = TeamShareService._live_shares(db, team.id, member.id)

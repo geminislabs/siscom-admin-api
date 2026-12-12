@@ -1,0 +1,17 @@
+{
+  "Clients": {
+    "teamslocalclient000000000001": {
+      "ClientId": "teamslocalclient000000000001",
+      "ClientName": "teams-local-web",
+      "ClientSecret": "teamslocalsecret00000000000000000000000000000000001",
+      "UserPoolId": "us-east-1_TeamsLocal",
+      "ExplicitAuthFlows": [
+        "ALLOW_USER_PASSWORD_AUTH",
+        "ALLOW_REFRESH_TOKEN_AUTH",
+        "ALLOW_ADMIN_USER_PASSWORD_AUTH"
+      ],
+      "CreationDate": "2026-11-16T00:00:00.000Z",
+      "LastModifiedDate": "2026-11-16T00:00:00.000Z"
+    }
+  }
+}

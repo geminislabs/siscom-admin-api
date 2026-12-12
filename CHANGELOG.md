@@ -45,6 +45,25 @@ la tabla nuevas. Para revertir también el esquema, corre `alembic downgrade
   `active`, `paused` y `revoked` (este último es terminal) y tiene su propia vigencia.
 - Vigencia de la membresía: `invites.membership_expires_at` se copia a `members.expires_at` al
   aceptar, y luego se ajusta con `PATCH /members/{id}` (`expires_at` / `clear_expires_at`).
+- Reloj de tres niveles en shares (NEXUS-S3-02): la vigencia efectiva es la menor entre
+  `teams.expires_at`, `members.expires_at` y `team_shares.expires_at` (`NULL` = sin límite;
+  `now >= expires_at` = vencido). `GET /teams/{id}/shares` agrega `remaining_seconds`
+  (`null` sin límite, `0` vencido). Una membresía vencida cuenta como no-miembro
+  (`403 MEMBERSHIP_EXPIRED`) y compartir en un team vencido responde `400 TEAM_EXPIRED`,
+  aunque el team siga en `ACTIVE`.
+- Unidades compartidas en el alcance del data token (NEXUS-S3-04): al emitir, el scope
+  (`dt:scope:<ref>:{dev,unit}`) incluye las unidades que **otros** miembros comparten hoy
+  con el usuario por sus teams, con `"access": "shared"` y como ventana `[desde, vence)`
+  (`desde` = el más tardío entre la creación del share y la entrada del viewer al team;
+  `vence` = la vigencia efectiva del reloj de tres niveles, evaluada en el instante de la
+  firma). Lo propio gana siempre: una unidad que el usuario ya ve conserva `access: full`
+  y su ventana. Lo que no es compartido se escribe byte a byte igual que antes (`access`
+  ausente equivale a `full`). Sin migración.
+
+### Fixed
+
+- `POST /teams/{id}/expire` y `/activate` respondían 500 con `expires_at` definido: comparaban
+  un `timestamptz` contra `utcnow()` naive.
 
 ## [1.69.0] - 2026-11-14
 

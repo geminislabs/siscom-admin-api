@@ -12,14 +12,16 @@ from app.main import app
 from app.models.account import Account
 from app.models.organization import Organization
 from app.models.organization_user import OrganizationRole, OrganizationUser
-from app.models.team import TeamInvite, TeamMember
+from app.models.team import Team, TeamInvite, TeamMember
 from app.models.unit import Unit
 from app.models.user import User
 from app.services.team_share_service import (
+    MEMBERSHIP_EXPIRED,
     SHARE_ALREADY_EXISTS,
     SHARE_MODERATION_ONLY,
     SHARE_REQUIRES_SELF,
     SHARE_REVOKED,
+    TEAM_EXPIRED,
     VEHICLE_SHARE_REQUIRES_ORG_OWNER,
 )
 from app.utils.datetime import utcnow
@@ -490,7 +492,7 @@ def test_invitacion_expone_membership_expires_at(
 # --- Lógica pura de vigencia efectiva ---
 
 
-def test_is_effective_respeta_estado_fuente_y_ambos_relojes():
+def test_is_effective_respeta_estado_fuente_y_los_tres_relojes():
     from app.models.team import TeamShare
     from app.services.team_share_service import is_effective
 
@@ -498,14 +500,17 @@ def test_is_effective_respeta_estado_fuente_y_ambos_relojes():
         base = {"source_type": "vehicle", "unit_id": uuid4(), "status": "active"}
         return TeamShare(**{**base, **kw})
 
+    pasado = utcnow() - timedelta(minutes=1)
+    team = Team(expires_at=None)
     vigente = TeamMember(expires_at=None)
-    vencido = TeamMember(expires_at=utcnow() - timedelta(minutes=1))
+    vencido = TeamMember(expires_at=pasado)
 
-    assert is_effective(share(), vigente)
-    assert not is_effective(share(), vencido)  # la membresía caducó
-    assert not is_effective(share(expires_at=utcnow() - timedelta(minutes=1)), vigente)
-    assert not is_effective(share(status="paused"), vigente)
-    assert not is_effective(share(source_type="none", unit_id=None), vigente)
+    assert is_effective(team, vigente, share())
+    assert not is_effective(team, vencido, share())  # la membresía caducó
+    assert not is_effective(Team(expires_at=pasado), vigente, share())  # el team
+    assert not is_effective(team, vigente, share(expires_at=pasado))  # el share
+    assert not is_effective(team, vigente, share(status="paused"))
+    assert not is_effective(team, vigente, share(source_type="none", unit_id=None))
 
 
 # --- Rutas de error y ciclo de vida adicionales (T2) ---
@@ -680,11 +685,14 @@ def test_membresia_vencida_apaga_el_share(
     db_session,
     test_user_data,
     test_unit_data,
+    org_member,
     mock_kafka_producer,
 ):
-    """El reloj del miembro corta el share aunque el share siga activo."""
+    """El reloj del miembro corta el share aunque el share siga activo, y
+    quien sigue vigente en el team lo ve apagado."""
     team_id = _create_team(authenticated_client)
     me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+    _join(authenticated_client, team_id, org_member, test_user_data)
     _share(
         authenticated_client,
         team_id,
@@ -696,26 +704,202 @@ def test_membresia_vencida_apaga_el_share(
     member.expires_at = utcnow() - timedelta(minutes=1)
     db_session.commit()
 
+    _act_as(org_member)
     data = authenticated_client.get(f"/api/v1/teams/{team_id}/shares").json()["data"]
     assert len(data) == 1
     assert data[0]["status"] == "active"
     assert data[0]["is_effective"] is False
+    assert data[0]["remaining_seconds"] == 0
 
 
-def test_effective_expires_at_toma_la_menor_o_none():
+# --- Reloj de tres niveles (NEXUS-S3-02) ---
+
+
+def test_membresia_vencida_cuenta_como_no_miembro(
+    authenticated_client, db_session, test_user_data, mock_kafka_producer
+):
+    team_id = _create_team(authenticated_client)
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+    member = db_session.get(TeamMember, me)
+    member.expires_at = utcnow() - timedelta(seconds=1)
+    db_session.commit()
+
+    res = authenticated_client.get(f"/api/v1/teams/{team_id}/shares")
+    assert res.status_code == status.HTTP_403_FORBIDDEN
+    assert res.json()["detail"] == MEMBERSHIP_EXPIRED
+
+
+def test_compartir_con_membresia_vencida_da_membership_expired(
+    authenticated_client, db_session, test_user_data, mock_kafka_producer
+):
+    team_id = _create_team(authenticated_client)
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+    member = db_session.get(TeamMember, me)
+    member.expires_at = utcnow() - timedelta(seconds=1)
+    db_session.commit()
+
+    res = _share(authenticated_client, team_id, me, source_type="none")
+    assert res.status_code == status.HTTP_403_FORBIDDEN
+    assert res.json()["detail"] == MEMBERSHIP_EXPIRED
+
+
+def test_compartir_en_team_con_reloj_vencido_da_team_expired(
+    authenticated_client, db_session, test_user_data, mock_kafka_producer
+):
+    """El reloj manda aunque el job aún no haya pasado el team a `expired`."""
+    team_id = _create_team(authenticated_client)
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+    team = db_session.get(Team, team_id)
+    team.expires_at = utcnow() - timedelta(seconds=1)
+    db_session.commit()
+    assert team.status == "ACTIVE"
+
+    res = _share(authenticated_client, team_id, me, source_type="none")
+    assert res.status_code == status.HTTP_400_BAD_REQUEST
+    assert res.json()["detail"] == TEAM_EXPIRED
+
+
+def test_compartir_en_team_expirado_da_team_expired(
+    authenticated_client, db_session, test_user_data, mock_kafka_producer
+):
+    team_id = _create_team(authenticated_client)
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+    team = db_session.get(Team, team_id)
+    team.expires_at = utcnow() - timedelta(seconds=1)
+    db_session.commit()
+    assert (
+        authenticated_client.post(f"/api/v1/teams/{team_id}/expire").status_code
+        == status.HTTP_200_OK
+    )
+
+    res = _share(authenticated_client, team_id, me, source_type="none")
+    assert res.status_code == status.HTTP_400_BAD_REQUEST
+    assert res.json()["detail"] == TEAM_EXPIRED
+
+
+def test_listado_expone_effective_expires_at_y_remaining_seconds(
+    authenticated_client,
+    db_session,
+    test_user_data,
+    test_unit_data,
+    mock_kafka_producer,
+):
+    team_id = _create_team(authenticated_client)
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+    _share(
+        authenticated_client,
+        team_id,
+        me,
+        source_type="vehicle",
+        unit_id=str(test_unit_data.id),
+        expires_at=_future(days=3),
+    )
+    url = f"/api/v1/teams/{team_id}/shares"
+
+    # Solo el share tiene reloj: manda el share.
+    data = authenticated_client.get(url).json()["data"][0]
+    assert data["effective_expires_at"] == data["expires_at"]
+    assert 3 * 86400 - 60 <= data["remaining_seconds"] <= 3 * 86400
+    assert data["is_effective"] is True
+
+    # El team vence antes: manda el team.
+    team = db_session.get(Team, team_id)
+    team.expires_at = utcnow() + timedelta(hours=1)
+    db_session.commit()
+    data = authenticated_client.get(url).json()["data"][0]
+    assert data["effective_expires_at"] != data["expires_at"]
+    assert 3600 - 60 <= data["remaining_seconds"] <= 3600
+    assert data["is_effective"] is True
+
+
+def test_listado_sin_relojes_remaining_seconds_es_null(
+    authenticated_client, test_user_data, test_unit_data, mock_kafka_producer
+):
+    team_id = _create_team(authenticated_client)
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+    _share(
+        authenticated_client,
+        team_id,
+        me,
+        source_type="vehicle",
+        unit_id=str(test_unit_data.id),
+    )
+    data = authenticated_client.get(f"/api/v1/teams/{team_id}/shares").json()["data"]
+    assert data[0]["effective_expires_at"] is None
+    assert data[0]["remaining_seconds"] is None
+    assert data[0]["is_effective"] is True
+
+
+def test_remaining_seconds_none_cero_y_entero():
+    from app.utils.datetime import remaining_seconds
+
+    now = utcnow()
+    assert remaining_seconds(None, now) is None
+    assert remaining_seconds(now, now) == 0
+    assert remaining_seconds(now - timedelta(hours=1), now) == 0
+    assert remaining_seconds(now + timedelta(seconds=90, milliseconds=900), now) == 90
+
+
+def test_is_effective_respeta_now_inyectado():
+    from app.models.team import TeamShare
+    from app.services.team_share_service import is_effective
+
+    vence = utcnow() + timedelta(hours=1)
+    share = TeamShare(source_type="vehicle", unit_id=uuid4(), status="active")
+    team = Team(expires_at=vence)
+    member = TeamMember(expires_at=None)
+    assert is_effective(team, member, share, now=vence - timedelta(seconds=1))
+    assert not is_effective(team, member, share, now=vence)  # el instante exacto
+
+
+def test_effective_expires_at_toma_la_menor_de_los_tres_o_none():
     from app.models.team import TeamShare
     from app.services.team_share_service import effective_expires_at
 
     corta = utcnow() + timedelta(days=1)
+    media = utcnow() + timedelta(days=5)
     larga = utcnow() + timedelta(days=9)
 
-    assert effective_expires_at(TeamShare(), TeamMember()) is None
-    assert effective_expires_at(TeamShare(expires_at=larga), TeamMember()) == larga
-    assert effective_expires_at(TeamShare(), TeamMember(expires_at=corta)) == corta
+    def eea(t=None, m=None, s=None):
+        return effective_expires_at(
+            Team(expires_at=t), TeamMember(expires_at=m), TeamShare(expires_at=s)
+        )
+
+    assert eea() is None  # NULL en los tres = sin límite
+    assert eea(s=larga) == larga
+    assert eea(m=corta) == corta
+    assert eea(t=media) == media
+    assert eea(s=larga, m=corta) == corta
+    # Cada reloj puede ser el que manda.
+    assert eea(t=corta, m=media, s=larga) == corta
+    assert eea(t=larga, m=corta, s=media) == corta
+    assert eea(t=media, m=larga, s=corta) == corta
+
+
+def test_effective_expires_at_compara_aware_y_naive():
+    from datetime import timezone
+
+    from app.models.team import TeamShare
+    from app.services.team_share_service import effective_expires_at
+
+    naive = utcnow() + timedelta(hours=1)
+    aware = (utcnow() + timedelta(hours=2)).replace(tzinfo=timezone.utc)
     assert (
-        effective_expires_at(TeamShare(expires_at=larga), TeamMember(expires_at=corta))
-        == corta
+        effective_expires_at(
+            Team(expires_at=aware), TeamMember(), TeamShare(expires_at=naive)
+        )
+        == naive
     )
+
+
+def test_is_within_null_es_sin_limite_y_el_instante_exacto_ya_vencio():
+    from app.services.team_share_service import is_within
+
+    now = utcnow()
+    assert is_within(None, now)
+    assert is_within(now + timedelta(seconds=1), now)
+    assert not is_within(now, now)  # now >= expires_at → no vigente
+    assert not is_within(now - timedelta(seconds=1), now)
 
 
 # --- Restricciones en base de datos ---

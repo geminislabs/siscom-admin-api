@@ -276,17 +276,85 @@ migración `048_team_shares_y_vigencias`).
 | `status` | `active` \| `paused` \| `revoked` (terminal) |
 | `expires_at` | vigencia del compartir, `null` = sin caducidad |
 
-La respuesta incluye además `membership_expires_at` (vigencia del miembro) y
-`effective_expires_at` = la menor de ambas. Una fuente solo llega al team si está
-`active`, es `vehicle` y `effective_expires_at` no ha pasado.
+### Reloj de tres niveles (NEXUS-S3-02)
+
+La vigencia de un share se rige por tres relojes independientes:
+
+| Reloj | Columna |
+| ----- | ------- |
+| Team | `teams.expires_at` |
+| Membresía | `members.expires_at` |
+| Share | `team_shares.expires_at` |
+
+- `effective_expires_at` = el **mínimo** de los tres. `null` en un reloj = sin límite;
+  si los tres son `null`, el share no caduca.
+- Un reloj está vencido cuando `now >= expires_at` (el instante exacto ya cuenta como
+  vencido).
+- `remaining_seconds` = segundos enteros hasta `effective_expires_at`: `null` sin
+  límite, `0` si ya venció (nunca negativo).
+- Una fuente solo llega al team si está `active`, es `vehicle` y
+  `effective_expires_at` no ha pasado (`is_effective`).
+
+La respuesta incluye además `membership_expires_at` (vigencia del miembro), como
+referencia.
+
+Errores del reloj:
+
+- Membresía vencida cuenta como **no-miembro**: toda operación que exige ser miembro
+  responde `403` con `detail: "MEMBERSHIP_EXPIRED"`.
+- Compartir en un team vencido (status `expired`, o `expires_at` ya pasado aunque el
+  team siga `ACTIVE` porque el job de expiración no ha corrido) responde `400` con
+  `detail: "TEAM_EXPIRED"`.
+
+### Unidades compartidas en el data token (NEXUS-S3-04)
+
+Al emitir un data token (`POST /auth/data-token`), el alcance del usuario incluye
+las unidades que **otros** miembros le comparten hoy por sus teams. Una unidad entra
+si el team está `ACTIVE` y vigente, la membresía del viewer y la de quien comparte
+están vigentes, y el share es `active`, `vehicle` y `is_effective` en el instante de
+la firma. Lo que el viewer comparte él mismo no cuenta.
+
+En Valkey (`dt:scope:<ref>:{dev,unit}`) esas concesiones llevan `"access": "shared"`
+y la ventana `[desde, vence)`:
+
+- `desde` = el más tardío entre la creación del share y la entrada del viewer al team
+  (quien llega después no hereda el histórico anterior);
+- `vence` = la menor entre `effective_expires_at` y la vigencia de la membresía del
+  viewer (`null` si no hay límite).
+
+```json
+{"id":"222222222222222","windows":[{"from":"2026-11-06T12:00:00+00:00","to":"2026-11-21T12:00:00+00:00"}],"access":"shared"}
+```
+
+Lo propio gana siempre: una unidad que el usuario ya ve por derecho propio conserva
+`access: full` y su ventana. `access` ausente equivale a `full`, así que lo no
+compartido queda byte a byte igual que antes.
 
 ### GET /api/v1/teams/{team_id}/shares
 
 Permiso: cualquier miembro, desde la cuenta del team. Filtros: `member_id`, `status`.
 
+```json
+{
+  "data": [
+    {
+      "id": "uuid",
+      "source_type": "vehicle",
+      "status": "active",
+      "expires_at": "2027-01-01T00:00:00Z",
+      "membership_expires_at": "2026-12-01T00:00:00Z",
+      "effective_expires_at": "2026-12-01T00:00:00Z",
+      "remaining_seconds": 1296000,
+      "is_effective": true
+    }
+  ]
+}
+```
+
 ### POST /api/v1/teams/{team_id}/members/{member_id}/shares
 
-Solo el propio miembro (`403 SHARE_REQUIRES_SELF`). Team `ACTIVE`.
+Solo el propio miembro (`403 SHARE_REQUIRES_SELF`), con membresía vigente
+(`403 MEMBERSHIP_EXPIRED`). Team `ACTIVE` y no vencido (`400 TEAM_EXPIRED`).
 
 ```json
 { "source_type": "vehicle", "unit_id": "uuid", "expires_at": "2027-01-01T00:00:00Z" }

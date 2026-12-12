@@ -80,7 +80,9 @@ def issue_for_subject(
     """
     moment = now or datetime.now(timezone.utc)
 
-    refs = accessible_refs(db, subject)
+    # La vigencia de lo compartido se evalúa en el mismo instante en que se
+    # firma el token: un share que vence justo ahora no entra en su alcance.
+    refs = accessible_refs(db, subject, now=moment)
     expires_at = compute_expiry(
         moment, next_scope_boundary=next_scope_boundary(db, subject)
     )
