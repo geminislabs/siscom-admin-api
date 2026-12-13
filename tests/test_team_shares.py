@@ -2,10 +2,11 @@
 
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import status
+from sqlalchemy import text
 
 from app.api.deps import get_current_user_full, get_team_rules_kafka_producer
 from app.main import app
@@ -342,7 +343,50 @@ def test_reactivar_vehiculo_repite_la_verificacion_de_dueno(
     url = f"/api/v1/teams/{team_id}/shares/{share_id}"
     assert authenticated_client.patch(url, json={"status": "paused"}).status_code == 200
 
-    # Mientras estaba pausado, pierde la propiedad de la organización.
+    # Mientras estaba pausado, pierde la propiedad de la organización por una
+    # escritura sin ORM (p. ej. otro servicio): el `before_flush` no la ve y el
+    # share sigue `paused`, así que la defensa es la verificación al reactivar.
+    db_session.execute(
+        text(
+            "UPDATE public.organization_users SET role = :rol"
+            " WHERE user_id = :u AND organization_id = :o"
+        ),
+        {
+            "rol": OrganizationRole.MEMBER.value,
+            "u": test_user_data.id,
+            "o": test_organization_data.id,
+        },
+    )
+    db_session.commit()
+    db_session.expire_all()
+
+    res = authenticated_client.patch(url, json={"status": "active"})
+    assert res.status_code == status.HTTP_403_FORBIDDEN
+    assert res.json()["detail"] == VEHICLE_SHARE_REQUIRES_ORG_OWNER
+
+
+def test_perder_el_owner_por_el_orm_revoca_el_share_pausado(
+    authenticated_client,
+    db_session,
+    test_user_data,
+    test_organization_data,
+    test_unit_data,
+    mock_kafka_producer,
+):
+    """NEXUS-S3-05b3: perder el derecho por el ORM marca `revoked` el share
+    (también uno `paused`), y `revoked` es terminal: no se puede reactivar."""
+    team_id = _create_team(authenticated_client)
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+    share_id = _share(
+        authenticated_client,
+        team_id,
+        me,
+        source_type="vehicle",
+        unit_id=str(test_unit_data.id),
+    ).json()["data"]["id"]
+    url = f"/api/v1/teams/{team_id}/shares/{share_id}"
+    assert authenticated_client.patch(url, json={"status": "paused"}).status_code == 200
+
     membership = (
         db_session.query(OrganizationUser)
         .filter(
@@ -355,9 +399,10 @@ def test_reactivar_vehiculo_repite_la_verificacion_de_dueno(
     db_session.commit()
     db_session.refresh(test_user_data)
 
+    assert db_session.get(TeamShare, UUID(share_id)).status == "revoked"
     res = authenticated_client.patch(url, json={"status": "active"})
-    assert res.status_code == status.HTTP_403_FORBIDDEN
-    assert res.json()["detail"] == VEHICLE_SHARE_REQUIRES_ORG_OWNER
+    assert res.status_code == status.HTTP_409_CONFLICT
+    assert res.json()["detail"] == SHARE_REVOKED
 
 
 def test_listado_filtra_por_estado_y_miembro(

@@ -41,6 +41,16 @@ QUÉ ESTRECHA
   `usuarios` y además se inserta en `revocation_outbox` con `scope_ref` NULL
   y `reason='membership_ended'` dentro de la misma transacción; el
   `after_commit` reclama esa fila con `vaciar_pendientes`).
+- Quien comparte un vehículo en Teams pierde el derecho sobre la unidad (la
+  unidad se borra —`deleted_at`— o cambia de organización, o su membresía en
+  `organization_users` deja de ser owner `ACTIVE` o se borra — NEXUS-S3-05b3)
+  → los demás miembros del team. En `before_flush` (`_anotar_shares`, después
+  de su bucle) el share pasa a `status='revoked'` por el ORM, nunca con un
+  DELETE (inv-aa3bb2c7), y se inserta en `revocation_outbox` una fila por
+  viewer (`viewers_del_share`, filtrado por `team_id`) con `scope_ref` NULL y
+  `reason='unit_right_lost'`. Los ids y el `(team_id, member_id, reason)`
+  quedan en `session.info` y el `after_commit` los reclama igual que los demás
+  shares. Ahí no se escribe en Valkey (inv-3f617d0b).
 
 "Quien veía la unidad" son sus concesiones en `user_units` más los owners
 activos de su organización (la de antes, si se movió).
@@ -97,6 +107,8 @@ _OUTBOX_POR_SHARE = "revocacion_outbox_por_share"
 # abierta: lista de `(id, user_id, reason)`.
 _OUTBOX_MEMBRESIAS = "revocacion_outbox_membresias"
 _MOTIVO_MEMBRESIA_TERMINADA = "membership_ended"
+# Quien comparte pierde el derecho sobre la unidad (NEXUS-S3-05b3).
+_MOTIVO_DERECHO_PERDIDO = "unit_right_lost"
 # `team_members.expires_at` se acorta con la membresía abierta: se revoca al
 # propio miembro y a los viewers de sus shares activos (NEXUS-S3-05b2, T7).
 _MOTIVO_MEMBRESIA_ACORTADA = "membership_shortened"
@@ -308,6 +320,245 @@ def _clasificar_vencimiento(obj: Any) -> Optional[str]:
     return "rewrite"
 
 
+# Campos cuyo cambio puede quitarle a un sharer el derecho sobre un vehículo.
+_CAMPOS_UNIDAD = ("deleted_at", "organization_id")
+_CAMPOS_MEMBRESIA = ("role", "status", "organization_id", "user_id")
+
+
+def _cambio_relevante(obj: Any, campos: tuple[str, ...]) -> bool:
+    return any(_historia(obj, campo)[0] for campo in campos)
+
+
+def _derecho(
+    defecto: bool,
+    unit_deleted_at: Any,
+    unit_org_id: Any,
+    team_account_id: Optional[UUID],
+    membresia: Any,
+    cuenta_de: Callable[[UUID], Optional[UUID]],
+) -> bool:
+    """`_derecho_a_compartir` con valores que pueden ser `_DESCONOCIDO`.
+
+    `membresia` es `(role, status)`, `None` (sin membresía) o `_DESCONOCIDO`.
+    Si algo no se conoce devuelve `defecto`: True para el estado de antes
+    (tenía derecho) y False para el de después (lo perdió). Así, ante la duda,
+    se revoca: revocar de más es inofensivo, de menos no.
+    """
+    from app.services.team_share_service import _derecho_a_compartir
+
+    rol, estado = membresia if isinstance(membresia, tuple) else (None, None)
+    if _DESCONOCIDO in (unit_deleted_at, unit_org_id, membresia, rol, estado):
+        return defecto
+    return _derecho_a_compartir(
+        unit_deleted_at=unit_deleted_at,
+        unit_account_id=cuenta_de(unit_org_id) if unit_org_id is not None else None,
+        team_account_id=team_account_id,
+        sharer_role=rol,
+        sharer_status=estado,
+    )
+
+
+def _revocar_shares_sin_derecho(session: Session) -> list[tuple[UUID, UUID]]:
+    """`before_flush` (NEXUS-S3-05b3): marca `revoked` los `TeamShare` de
+    vehículo que pasan de tener derecho a no tenerlo por este flush, y
+    devuelve sus `(team_id, member_id)`.
+
+    Qué quita el derecho (regla única `_derecho_a_compartir`):
+
+    a. un `Unit` dirty cuyo `deleted_at` o `organization_id` cambia → todos los
+       shares no revocados de esa unidad, cada uno con la membresía de su
+       sharer en la organización de antes y en la de después;
+    b. un `OrganizationUser` dirty cuyo `role`, `status`, `organization_id` o
+       `user_id` cambia → los shares no revocados cuyo `member.user_id` es el
+       `user_id` de antes y cuya unidad es de la `organization_id` de antes;
+    c. un `OrganizationUser` en `session.deleted` → igual que (b).
+
+    Los inserts (`session.new`) nunca quitan derecho: no se evalúan, solo se
+    tienen en cuenta como estado «después». El estado de antes sale de la
+    historia del objeto que cambió y, si no cambió, de la tabla (la base aún
+    no tiene este flush); el de después, de los objetos de la sesión y, si no
+    están, de la tabla. Un valor anterior `_DESCONOCIDO` cuenta como «tenía
+    derecho»; uno nuevo, como «no lo tiene».
+
+    Las lecturas van por `session.connection()`; el cambio de estado, por el
+    ORM (`session.query(TeamShare)` + asignar `status`) para que pase por los
+    listeners: nunca `DELETE`, `db.delete` (inv-aa3bb2c7) ni un UPDATE por la
+    conexión. Si nada relevante cambió, no hace ninguna consulta.
+    """
+    from sqlalchemy import and_, or_, select
+
+    from app.models.organization import Organization
+    from app.models.organization_user import OrganizationUser
+    from app.models.team import Team, TeamMember, TeamShare
+    from app.models.unit import Unit
+
+    # 1. Qué cambió (en memoria, sin consultas).
+    # unit_id → (deleted_at, organization_id) antes y después.
+    unidad_antes: dict[UUID, tuple[Any, Any]] = {}
+    unidad_despues: dict[UUID, tuple[Any, Any]] = {}
+    # (organization_id, user_id) → (role, status) | None | _DESCONOCIDO.
+    memb_antes: dict[tuple[Any, Any], Any] = {}
+    memb_despues: dict[tuple[Any, Any], Any] = {}
+    claves_perdidas: set[tuple[Any, Any]] = set()
+
+    for obj in session.dirty:
+        if isinstance(obj, Unit) and _cambio_relevante(obj, _CAMPOS_UNIDAD):
+            unidad_antes[obj.id] = (
+                _historia(obj, "deleted_at")[1],
+                _historia(obj, "organization_id")[1],
+            )
+            unidad_despues[obj.id] = (obj.deleted_at, obj.organization_id)
+        elif isinstance(obj, OrganizationUser) and _cambio_relevante(
+            obj, _CAMPOS_MEMBRESIA
+        ):
+            clave = (
+                _clave_anterior(obj, "organization_id"),
+                _clave_anterior(obj, "user_id"),
+            )
+            memb_antes[clave] = (_historia(obj, "role")[1], _historia(obj, "status")[1])
+            claves_perdidas.add(clave)
+    for obj in session.deleted:
+        if isinstance(obj, OrganizationUser):
+            clave = (
+                _clave_anterior(obj, "organization_id"),
+                _clave_anterior(obj, "user_id"),
+            )
+            memb_antes[clave] = (_historia(obj, "role")[1], _historia(obj, "status")[1])
+            claves_perdidas.add(clave)
+            memb_despues[clave] = None
+
+    if not unidad_antes and not claves_perdidas:
+        return []
+
+    # Estado «después» de las membresías que siguen en la sesión. Primero se
+    # vacían las claves que se dejan, luego se ponen las nuevas: si dos filas
+    # se intercambian la clave, gana la que la tiene ahora.
+    for clave in claves_perdidas:
+        memb_despues.setdefault(clave, None)
+    for obj in list(session.dirty) + list(session.new):
+        if isinstance(obj, OrganizationUser) and obj not in session.deleted:
+            memb_despues[(obj.organization_id, obj.user_id)] = (
+                _valor(obj.role),
+                _valor(obj.status),
+            )
+
+    # 2. Shares afectados, leídos en la transacción (estado antes del flush).
+    conn = session.connection()
+    shares = TeamShare.__table__
+    teams = Team.__table__
+    miembros = TeamMember.__table__
+    unidades = Unit.__table__
+    afectan = []
+    if unidad_antes:
+        afectan.append(shares.c.unit_id.in_(list(unidad_antes)))
+    for org_id, user_id in claves_perdidas:
+        afectan.append(
+            and_(miembros.c.user_id == user_id, unidades.c.organization_id == org_id)
+        )
+    filas = conn.execute(
+        select(
+            shares.c.id,
+            shares.c.team_id,
+            shares.c.member_id,
+            shares.c.unit_id,
+            teams.c.account_id,
+            miembros.c.user_id,
+            unidades.c.organization_id,
+            unidades.c.deleted_at,
+        )
+        .select_from(
+            shares.join(teams, teams.c.id == shares.c.team_id)
+            .join(miembros, miembros.c.id == shares.c.member_id)
+            .join(unidades, unidades.c.id == shares.c.unit_id)
+        )
+        .where(
+            shares.c.source_type == "vehicle",
+            shares.c.status != "revoked",
+            or_(*afectan),
+        )
+    ).all()
+    if not filas:
+        return []
+
+    cuentas: dict[UUID, Optional[UUID]] = {}
+    nuevas_orgs = {o.id: o for o in session.new if isinstance(o, Organization)}
+
+    def cuenta_de(org_id: UUID) -> Optional[UUID]:
+        # Mismo fallback que `TeamService.resolve_account_id`: si la
+        # organización no existe, su id hace de cuenta (y no casará con
+        # ningún team).
+        if org_id not in cuentas:
+            if org_id in nuevas_orgs:
+                cuentas[org_id] = nuevas_orgs[org_id].account_id
+            else:
+                cuenta = conn.execute(
+                    select(Organization.__table__.c.account_id).where(
+                        Organization.__table__.c.id == org_id
+                    )
+                ).scalar()
+                cuentas[org_id] = cuenta if cuenta is not None else org_id
+        return cuentas[org_id]
+
+    en_tabla: dict[tuple[Any, Any], Any] = {}
+
+    def membresia_en_tabla(org_id: Any, user_id: Any) -> Any:
+        clave = (org_id, user_id)
+        if clave not in en_tabla:
+            tabla = OrganizationUser.__table__
+            fila = conn.execute(
+                select(tabla.c.role, tabla.c.status).where(
+                    tabla.c.organization_id == org_id, tabla.c.user_id == user_id
+                )
+            ).first()
+            en_tabla[clave] = (fila.role, fila.status) if fila is not None else None
+        return en_tabla[clave]
+
+    def membresia(memb: dict[tuple[Any, Any], Any], org_id: Any, user_id: Any) -> Any:
+        if org_id is _DESCONOCIDO:
+            return _DESCONOCIDO
+        if (org_id, user_id) in memb:
+            return memb[(org_id, user_id)]
+        return membresia_en_tabla(org_id, user_id)
+
+    # 3. Los que pasan de True a False.
+    perdidos: dict[UUID, tuple[UUID, UUID]] = {}
+    for fila in filas:
+        borrada_antes, org_antes = unidad_antes.get(
+            fila.unit_id, (fila.deleted_at, fila.organization_id)
+        )
+        borrada_despues, org_despues = unidad_despues.get(
+            fila.unit_id, (fila.deleted_at, fila.organization_id)
+        )
+        antes = _derecho(
+            True,
+            borrada_antes,
+            org_antes,
+            fila.account_id,
+            membresia(memb_antes, org_antes, fila.user_id),
+            cuenta_de,
+        )
+        if not antes:
+            continue
+        despues = _derecho(
+            False,
+            borrada_despues,
+            org_despues,
+            fila.account_id,
+            membresia(memb_despues, org_despues, fila.user_id),
+            cuenta_de,
+        )
+        if not despues:
+            perdidos[fila.id] = (fila.team_id, fila.member_id)
+
+    if not perdidos:
+        return []
+    # Marcar `revoked` por el ORM: entra en este mismo flush. Así el share no
+    # revive si el sharer recupera el derecho y libera `uq_team_shares_live_unit`.
+    for share in session.query(TeamShare).filter(TeamShare.id.in_(list(perdidos))):
+        share.status = "revoked"
+    return [perdidos[i] for i in sorted(perdidos, key=str)]
+
+
 def _shares_activos_del_team(conn: Any, team_id: UUID) -> list[UUID]:
     """`member_id` de los `TeamShare` con `status='active'` del team, leídos
     con la conexión de la propia transacción. Solo ese `team_id`: nunca otro
@@ -382,6 +633,12 @@ def _anotar_shares(session: Session, _flush_context: Any, _instances: Any) -> No
       vía de shares para sus viewers. Alargarlo o quitarle la fecha no encola
       nada. Si el mismo flush termina la membresía, gana el fin: el cambio de
       `expires_at` se ignora y no hay filas duplicadas.
+    - Después de lo anterior, los shares de vehículo cuyo sharer pierde el
+      derecho sobre la unidad en este flush (unidad borrada o reasignada,
+      membresía que deja de ser owner ACTIVE o se borra —NEXUS-S3-05b3) se
+      marcan `revoked` por el ORM y se encolan con `reason='unit_right_lost'`
+      (`_revocar_shares_sin_derecho`), salvo los que ya estrechan por su
+      propio cambio en este flush.
 
     Si la transacción se confirma, las revocaciones quedan pendientes aunque
     Valkey falle justo después; si se revierte, el rollback se lleva las filas.
@@ -473,6 +730,16 @@ def _anotar_shares(session: Session, _flush_context: Any, _instances: Any) -> No
                     clave = (team_id, member_id, _MOTIVO_MEMBRESIA_ACORTADA)
                     revocar.add(clave)
                     nuevos.append(clave)
+        # Después del bucle (NEXUS-S3-05b3): los shares cuyo sharer pierde el
+        # derecho sobre la unidad. Los que ya estrechan en este flush por su
+        # propio cambio no se reclasifican ni se encolan dos veces.
+        ya_en_revocar = {(t, m) for t, m, _ in nuevos}
+        for par in _revocar_shares_sin_derecho(session):
+            if par in ya_en_revocar:
+                continue
+            ya_en_revocar.add(par)
+            revocar.add((*par, _MOTIVO_DERECHO_PERDIDO))
+            nuevos.append((*par, _MOTIVO_DERECHO_PERDIDO))
         # Si el mismo share se revoca y se reescribe, gana revocar.
         revocados = {(team_id, member_id) for team_id, member_id, _ in revocar}
         reescribir -= revocados

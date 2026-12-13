@@ -96,6 +96,46 @@ def is_effective(
     return is_within(effective_expires_at(team, member, share), now)
 
 
+def _derecho_a_compartir(
+    unit_deleted_at: Optional[datetime],
+    unit_account_id: Optional[UUID],
+    team_account_id: Optional[UUID],
+    sharer_role: Optional[str],
+    sharer_status: Optional[str],
+) -> bool:
+    """Núcleo puro de la regla de «quién puede compartir» (NEXUS-S3-05b3).
+
+    No toca el ORM ni la base: recibe los valores ya resueltos, de modo que la
+    misma regla se puede evaluar con los valores de antes de un cambio
+    (`history.deleted` en `before_flush`) y con los de después, sin depender
+    de `user.organization_memberships`, que puede estar desfasado.
+
+    - `unit_deleted_at`: `deleted_at` de la unidad (no None ⇒ borrada).
+    - `unit_account_id`: cuenta (marca) de la organización dueña de la unidad.
+    - `team_account_id`: cuenta (marca) del team.
+    - `sharer_role` / `sharer_status`: `role` y `status` de la membresía de
+      quien comparte en esa organización; `None` si no tiene membresía.
+
+    Es la misma semántica que `can_share_unit` (y que `User.is_owner_of`)."""
+    if unit_deleted_at is not None:
+        return False
+    if unit_account_id is None or unit_account_id != team_account_id:
+        return False
+    return (
+        sharer_role == OrganizationRole.OWNER.value
+        and sharer_status == MembershipStatus.ACTIVE.value
+    )
+
+
+def _membresia_en(user: User, organization_id: UUID) -> Optional[OrganizationUser]:
+    """Primera membresía de `user` en `organization_id`, con el mismo recorrido
+    que `User.is_owner_of`; `None` si no la tiene."""
+    for membership in user.organization_memberships:
+        if membership.organization_id == organization_id:
+            return membership
+    return None
+
+
 def can_share_unit(db: Session, team: Team, user: User, unit: Optional[Unit]) -> bool:
     """Única fuente de verdad de «quién puede compartir» un vehículo con un team
     (NEXUS-S3-05e). La usan el POST de shares y `GET /teams/{id}/shareable-units`,
@@ -113,10 +153,17 @@ def can_share_unit(db: Session, team: Team, user: User, unit: Optional[Unit]) ->
     derecho a reexponerla. Solo lee; no escribe ni lanza HTTPException. Para
     traducir un False a 404 o 403 está `TeamShareService._require_vehicle_rights`."""
     if unit is None or unit.deleted_at is not None:
+        # Atajo: evita resolver la cuenta de una unidad que no se puede
+        # compartir; `_derecho_a_compartir` daría el mismo False.
         return False
-    if TeamService.resolve_account_id(db, unit.organization_id) != team.account_id:
-        return False
-    return user.is_owner_of(unit.organization_id)
+    membership = _membresia_en(user, unit.organization_id)
+    return _derecho_a_compartir(
+        unit_deleted_at=unit.deleted_at,
+        unit_account_id=TeamService.resolve_account_id(db, unit.organization_id),
+        team_account_id=team.account_id,
+        sharer_role=membership.role if membership is not None else None,
+        sharer_status=membership.status if membership is not None else None,
+    )
 
 
 class TeamShareService:

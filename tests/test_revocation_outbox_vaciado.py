@@ -189,7 +189,16 @@ def test_motivos_definidos_en_el_servicio():
         "revoked",
         "shortened",
         "membership_ended",
+        "unit_right_lost",
     }
+
+
+def test_motivo_de_derecho_perdido_es_un_motivo_valido():
+    """El motivo que encola `_anotar_shares` para NEXUS-S3-05b3 está en MOTIVOS."""
+    from app.services import session_revocation
+
+    assert session_revocation._MOTIVO_DERECHO_PERDIDO == "unit_right_lost"
+    assert session_revocation._MOTIVO_DERECHO_PERDIDO in revocation_outbox.MOTIVOS
 
 
 def test_aplicar_fila_solo_la_llama_vaciar_pendientes():

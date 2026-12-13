@@ -20,6 +20,7 @@ import pytest
 
 from app.models.device import Device
 from app.models.organization import Organization
+from app.models.organization_user import OrganizationRole, OrganizationUser
 from app.models.team import Team, TeamMember, TeamShare
 from app.models.unit import Unit
 from app.models.unit_device import UnitDevice
@@ -112,6 +113,19 @@ def escena(db_session, test_account_data, test_organization_data, test_user_data
         full_name="Sharer",
     )
     db.add(sharer)
+    db.flush()
+    # Quien comparte es `owner` ACTIVE de la organización de la unidad: es lo
+    # que exige `can_share_unit` y lo que vuelve a exigir `shared_unit_windows`
+    # (NEXUS-S3-05b3).
+    # Comparte una unidad de cada organización, así que es owner de las dos.
+    for org_id in (org_ajena.id, test_organization_data.id):
+        db.add(
+            OrganizationUser(
+                organization_id=org_id,
+                user_id=sharer.id,
+                role=OrganizationRole.OWNER.value,
+            )
+        )
     db.flush()
 
     _unidad(db, test_organization_data.id, PROPIA)

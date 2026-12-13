@@ -13,9 +13,13 @@ import sys
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg2.errors import ForeignKeyViolation
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
+from app.models.team import Team, TeamMember, TeamShare
+from app.models.unit import Unit
+from app.models.user_unit import UserUnit
 from tests import esquema_desechable as desechable
 
 BASE = "siscom_test_membresias_esquema"
@@ -198,25 +202,63 @@ def test_dos_membresias_vigentes_del_mismo_par_chocan(engine):
             tx.rollback()
 
 
-def test_borrar_una_unidad_con_shares_falla(engine):
+def _assert_fk_team_shares_unit(exc: IntegrityError) -> None:
+    """Comprueba que el error viene de `fk_team_shares_unit` (RESTRICT) y no
+    de otra tabla o restricción."""
+    assert isinstance(
+        exc.orig, ForeignKeyViolation
+    ), f"Se esperaba ForeignKeyViolation, llegó {type(exc.orig).__name__}: {exc}"
+    assert exc.orig.diag.constraint_name == "fk_team_shares_unit"
+    assert exc.orig.diag.schema_name == "team"
+    assert exc.orig.diag.table_name == "team_shares"
+
+
+@pytest.mark.parametrize("estado", ["active", "revoked"])
+def test_borrar_una_unidad_con_shares_falla(engine, estado):
+    """DELETE SQL de una unidad con un `team_share` falla por `fk_team_shares_unit`
+    (ON DELETE RESTRICT) y, tras el rollback, tanto el share como la unidad siguen ahí.
+    """
     with engine.connect() as c:
         tx = c.begin()
         try:
             d = _escenario(c)
             mid = _miembro(c, d["team"], d["usuario"])
-            c.execute(
+            share_id = c.execute(
                 text("""
                     INSERT INTO team.team_shares
-                        (team_id, member_id, source_type, unit_id)
-                    VALUES (:t, :m, 'vehicle', :u)
+                        (team_id, member_id, source_type, unit_id, status)
+                    VALUES (:t, :m, 'vehicle', :u, :s)
+                    RETURNING id
                     """),
-                {"t": str(d["team"]), "m": str(mid), "u": str(d["unidad"])},
-            )
-            with pytest.raises(IntegrityError, match="fk_team_shares_unit"):
-                c.execute(
-                    text("DELETE FROM public.units WHERE id = :u"),
-                    {"u": str(d["unidad"])},
-                )
+                {
+                    "t": str(d["team"]),
+                    "m": str(mid),
+                    "u": str(d["unidad"]),
+                    "s": estado,
+                },
+            ).scalar_one()
+            with pytest.raises(IntegrityError) as exc:
+                with c.begin_nested():
+                    c.execute(
+                        text("DELETE FROM public.units WHERE id = :u"),
+                        {"u": str(d["unidad"])},
+                    )
+            _assert_fk_team_shares_unit(exc.value)
+            # Tras el rollback del savepoint, el share y la unidad siguen intactos.
+            share = c.execute(
+                text(
+                    "SELECT id, unit_id, status FROM team.team_shares WHERE id = :sid"
+                ),
+                {"sid": str(share_id)},
+            ).one_or_none()
+            assert share is not None
+            assert share.unit_id == d["unidad"]
+            assert share.status == estado
+            unidad = c.execute(
+                text("SELECT id FROM public.units WHERE id = :u"),
+                {"u": str(d["unidad"])},
+            ).scalar_one_or_none()
+            assert unidad == d["unidad"]
         finally:
             tx.rollback()
 
@@ -301,3 +343,113 @@ def test_downgrade_sin_historial_revierte_y_upgrade_repone(engine):
         assert not _hay(
             c, "SELECT 1 FROM pg_constraint WHERE conname = 'uq_team_member'"
         )
+
+
+# --- El modelo (`create_all()` de la base de tests) y el ORM respetan RESTRICT ---
+
+
+def _crear_unidad_y_share_orm(
+    db_session,
+    test_account_data,
+    test_organization_data,
+    test_user_data,
+    *,
+    estado: str = "active",
+    con_hijo_user_unit: bool = False,
+) -> tuple[Unit, TeamShare, UserUnit | None]:
+    unit = Unit(
+        id=uuid4(),
+        organization_id=test_organization_data.id,
+        unit_ref=uuid4(),
+        name="Unidad protegida por RESTRICT",
+    )
+    team = Team(
+        id=uuid4(),
+        account_id=test_account_data.id,
+        name="Equipo RESTRICT",
+        type="FAMILY",
+        created_by_user_id=test_user_data.id,
+    )
+    member = TeamMember(
+        id=uuid4(),
+        team_id=team.id,
+        user_id=test_user_data.id,
+        role="OWNER",
+    )
+    share = TeamShare(
+        id=uuid4(),
+        team_id=team.id,
+        member_id=member.id,
+        source_type="vehicle",
+        unit_id=unit.id,
+        status=estado,
+        created_by_user_id=test_user_data.id,
+    )
+    db_session.add_all([unit, team, member, share])
+    user_unit: UserUnit | None = None
+    if con_hijo_user_unit:
+        user_unit = UserUnit(
+            id=uuid4(),
+            user_id=test_user_data.id,
+            unit_id=unit.id,
+            role="viewer",
+        )
+        db_session.add(user_unit)
+    db_session.commit()
+    return unit, share, user_unit
+
+
+def test_sql_delete_unidad_con_share_falla_por_restrict(
+    db_session, test_account_data, test_organization_data, test_user_data
+):
+    """`DELETE FROM units WHERE id = :unit` con un `TeamShare` en el esquema del
+    modelo lanza `IntegrityError` (`ForeignKeyViolation` sobre `fk_team_shares_unit`)
+    y tras el rollback la fila del share sigue ahí (NEXUS-S3-05b3 T7)."""
+    unit, share, _ = _crear_unidad_y_share_orm(
+        db_session, test_account_data, test_organization_data, test_user_data
+    )
+
+    with pytest.raises(IntegrityError) as exc:
+        db_session.execute(
+            text("DELETE FROM units WHERE id = :unit"), {"unit": unit.id}
+        )
+    _assert_fk_team_shares_unit(exc.value)
+    db_session.rollback()
+
+    share_actual = db_session.get(TeamShare, share.id)
+    assert share_actual is not None
+    assert share_actual.unit_id == unit.id
+    assert share_actual.status == "active"
+    assert db_session.get(Unit, unit.id) is not None
+
+
+@pytest.mark.parametrize("estado", ["active", "revoked"])
+def test_orm_delete_unidad_con_share_falla_por_restrict(
+    db_session, test_account_data, test_organization_data, test_user_data, estado
+):
+    """`db.delete(unit)` del ORM borra en cascada sus hijos (`delete-orphan`) y
+    choca contra `fk_team_shares_unit` (RESTRICT), nunca contra otra tabla. Tras
+    el rollback siguen ahí el share, la unidad y el hijo en cascada (NEXUS-S3-05b3 T7).
+    """
+    unit, share, user_unit = _crear_unidad_y_share_orm(
+        db_session,
+        test_account_data,
+        test_organization_data,
+        test_user_data,
+        estado=estado,
+        con_hijo_user_unit=True,
+    )
+    assert user_unit is not None
+
+    db_session.delete(unit)
+    with pytest.raises(IntegrityError) as exc:
+        db_session.commit()
+    _assert_fk_team_shares_unit(exc.value)
+    db_session.rollback()
+
+    share_actual = db_session.get(TeamShare, share.id)
+    assert share_actual is not None
+    assert share_actual.unit_id == unit.id
+    assert share_actual.status == estado
+    assert db_session.get(Unit, unit.id) is not None
+    assert db_session.get(UserUnit, user_unit.id) is not None

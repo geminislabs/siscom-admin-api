@@ -14,6 +14,7 @@ import pytest
 from app.models.account import Account
 from app.models.device import Device
 from app.models.organization import Organization
+from app.models.organization_user import OrganizationRole, OrganizationUser
 from app.models.team import Team, TeamMember, TeamShare
 from app.models.unit import Unit
 from app.models.unit_device import UnitDevice
@@ -67,6 +68,17 @@ def escena(db_session, test_account_data, test_organization_data, test_user_data
         full_name="Sharer",
     )
     db.add(sharer)
+    db.flush()
+    # Quien comparte es `owner` ACTIVE de la organización de la unidad: es lo
+    # que exige `can_share_unit` y lo que vuelve a exigir `shared_unit_windows`
+    # (NEXUS-S3-05b3).
+    db.add(
+        OrganizationUser(
+            organization_id=org_ajena.id,
+            user_id=sharer.id,
+            role=OrganizationRole.OWNER.value,
+        )
+    )
     db.flush()
 
     propia, dev_propio = _unit_with_device(db, test_organization_data.id, "1" * 15)
@@ -449,3 +461,202 @@ def test_shared_unit_windows_sin_cuenta_no_devuelve_nada(db_session, escena):
     assert escena["ajena"].id in shared_unit_windows(
         db_session, escena["viewer"].id, escena["team"].account_id, NOW
     )
+
+
+# --- NEXUS-S3-05b3 · T4: el corte persiste al reemitir el token -----------
+#
+# `before_flush` marca `revoked` el share cuando quien comparte pierde el
+# derecho sobre la unidad. Estos tests cambian la base **sin el ORM** (un
+# UPDATE/DELETE en SQL, como haría otro servicio sobre la misma base), así que
+# ningún listener corre y el share sigue `active`. Aun así `shared_unit_windows`
+# —y con él `shared_refs` y la emisión del data-token— no debe devolver la
+# unidad: el filtro de owner ACTIVE es defensa en profundidad.
+
+
+def _ventanas(db, escena):
+    from app.services.access_control import shared_unit_windows
+
+    return shared_unit_windows(db, escena["viewer"].id, escena["team"].account_id, NOW)
+
+
+def _compartidas(db, escena):
+    from app.services.access_control import shared_refs
+
+    return shared_refs(db, escena["viewer"].id, escena["team"].account_id, NOW)
+
+
+def _sin_orm(db, sql, **params):
+    from sqlalchemy import text
+
+    db.execute(text(sql), params)
+    db.commit()
+    db.expire_all()
+
+
+def _assert_cortado(db, escena):
+    assert escena["ajena"].id not in _ventanas(db, escena)
+    compartidas = _compartidas(db, escena)
+    assert escena["ajena"].unit_ref not in compartidas.units
+    assert escena["dev_ajeno"].device_ref not in compartidas.devices
+    refs = _refs(db, escena)
+    assert escena["ajena"].unit_ref not in refs.units
+    assert escena["dev_ajeno"].device_ref not in refs.devices
+    # El share sigue `active` en la tabla: el corte lo hace la lectura.
+    db.refresh(escena["share"])
+    assert escena["share"].status == "active"
+
+
+def test_t4_sharer_owner_activo_ve_la_unidad_compartida(db_session, escena):
+    """Control: con el sharer owner ACTIVE la unidad entra."""
+    assert escena["ajena"].id in _ventanas(db_session, escena)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE organization_users SET role = 'member' "
+        "WHERE user_id = :u AND organization_id = :o",
+        "UPDATE organization_users SET status = 'INACTIVE' "
+        "WHERE user_id = :u AND organization_id = :o",
+        "DELETE FROM organization_users WHERE user_id = :u AND organization_id = :o",
+    ],
+    ids=["pierde-rol-owner", "membresia-inactiva", "sin-membresia"],
+)
+def test_t4_sharer_sin_derecho_sin_orm_no_entra(db_session, escena, sql):
+    _sin_orm(
+        db_session,
+        sql,
+        u=escena["sharer"].id,
+        o=escena["ajena"].organization_id,
+    )
+    _assert_cortado(db_session, escena)
+
+
+def test_t4_unidad_reasignada_sin_orm_no_entra(db_session, escena):
+    """
+    La unidad pasa a otra organización de la misma cuenta donde el sharer no es
+    owner: el filtro de marca no la corta (sigue en la cuenta), el de owner sí.
+    """
+    otra = Organization(
+        id=uuid4(),
+        account_id=escena["team"].account_id,
+        name="Destino",
+        status="ACTIVE",
+    )
+    db_session.add(otra)
+    db_session.commit()
+    _sin_orm(
+        db_session,
+        "UPDATE units SET organization_id = :o WHERE id = :u",
+        o=otra.id,
+        u=escena["ajena"].id,
+    )
+    _assert_cortado(db_session, escena)
+
+
+def test_t4_owner_en_otra_organizacion_no_basta(db_session, escena):
+    """Ser owner de *otra* organización de la cuenta no da derecho sobre esta."""
+    db_session.add(
+        OrganizationUser(
+            organization_id=escena["org_id"],
+            user_id=escena["sharer"].id,
+            role=OrganizationRole.OWNER.value,
+        )
+    )
+    db_session.commit()
+    _sin_orm(
+        db_session,
+        "UPDATE organization_users SET role = 'admin' "
+        "WHERE user_id = :u AND organization_id = :o",
+        u=escena["sharer"].id,
+        o=escena["ajena"].organization_id,
+    )
+    _assert_cortado(db_session, escena)
+
+
+def test_t4_unidad_borrada_sin_orm_no_entra(db_session, escena):
+    _sin_orm(
+        db_session,
+        "UPDATE units SET deleted_at = now() WHERE id = :u",
+        u=escena["ajena"].id,
+    )
+    _assert_cortado(db_session, escena)
+
+
+# --- NEXUS-S3-05b3 · T5: criterio 2 (`shared_unit_windows` y `shared_refs`) -
+
+
+def _assert_visible_en_compartidos(db, escena):
+    assert escena["ajena"].id in _ventanas(db, escena)
+    compartidas = _compartidas(db, escena)
+    assert escena["ajena"].unit_ref in compartidas.units
+    assert escena["dev_ajeno"].device_ref in compartidas.devices
+
+
+def _assert_fuera_de_compartidos(db, escena):
+    assert escena["ajena"].id not in _ventanas(db, escena)
+    compartidas = _compartidas(db, escena)
+    assert escena["ajena"].unit_ref not in compartidas.units
+    assert escena["dev_ajeno"].device_ref not in compartidas.devices
+
+
+def test_t5_unidad_con_deleted_at_no_aparece_en_ventanas_ni_shared_refs(
+    db_session, escena
+):
+    _assert_visible_en_compartidos(db_session, escena)
+
+    escena["ajena"].deleted_at = NOW
+    db_session.commit()
+
+    _assert_fuera_de_compartidos(db_session, escena)
+
+
+@pytest.mark.parametrize(
+    "rol_en_destino",
+    [None, OrganizationRole.MEMBER],
+    ids=["sin-membresia", "solo-member"],
+)
+def test_t5_unidad_reasignada_sale_de_ventanas_y_shared_refs(
+    db_session, escena, rol_en_destino
+):
+    _assert_visible_en_compartidos(db_session, escena)
+
+    destino = Organization(
+        id=uuid4(),
+        account_id=escena["team"].account_id,
+        name="Destino sin owner",
+        status="ACTIVE",
+    )
+    db_session.add(destino)
+    db_session.flush()
+    if rol_en_destino is not None:
+        db_session.add(
+            OrganizationUser(
+                organization_id=destino.id,
+                user_id=escena["sharer"].id,
+                role=rol_en_destino.value,
+            )
+        )
+    escena["ajena"].organization_id = destino.id
+    db_session.commit()
+
+    _assert_fuera_de_compartidos(db_session, escena)
+
+
+def test_t5_sharer_degradado_a_member_sale_de_ventanas_y_shared_refs(
+    db_session, escena
+):
+    _assert_visible_en_compartidos(db_session, escena)
+
+    membresia = (
+        db_session.query(OrganizationUser)
+        .filter_by(
+            organization_id=escena["ajena"].organization_id,
+            user_id=escena["sharer"].id,
+        )
+        .one()
+    )
+    membresia.role = OrganizationRole.MEMBER.value
+    db_session.commit()
+
+    _assert_fuera_de_compartidos(db_session, escena)

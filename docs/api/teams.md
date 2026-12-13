@@ -393,6 +393,14 @@ si el team está `ACTIVE` y vigente, la membresía del viewer y la de quien comp
 están vigentes, y el share es `active`, `vehicle` y `is_effective` en el instante de
 la firma. Lo que el viewer comparte él mismo no cuenta.
 
+Además, la unidad no puede estar borrada (`deleted_at`) y quien comparte tiene que
+seguir siendo `owner` con membresía `ACTIVE` en la organización **actual** de la
+unidad (la misma regla que [`can_share_unit`](#regla-can_share_unit)). Si deja de
+serlo —la unidad se borra o se reasigna a otra organización, o pierde el rol de
+owner o la membresía—, la unidad deja de entrar al reemitir el token aunque la
+fila del share no haya cambiado (por ejemplo, tras un cambio hecho directamente en
+la base). NEXUS-S3-05b3.
+
 En Valkey (`dt:scope:<ref>:{dev,unit}`) esas concesiones llevan `"access": "shared"`
 y la ventana `[desde, vence)`:
 
@@ -480,6 +488,13 @@ para enumerar teams ajenos. A diferencia del resto de operaciones de miembro
 ### GET /api/v1/teams/{team_id}/shares
 
 Permiso: cualquier miembro vigente, desde la cuenta del team. Muestra solo shares de miembros vigentes (`active_member_filter()`). Filtros: `member_id`, `status`.
+
+Un share pasa a `revoked` también cuando quien comparte pierde el derecho sobre la
+unidad: la unidad se borra (`deleted_at`) o se reasigna a otra organización, o
+quien comparte deja de ser `owner` con membresía `ACTIVE` en ella (NEXUS-S3-05b3).
+El cambio se hace en la misma transacción que lo provoca y es terminal: el share no
+revive si después recupera el derecho, y hay que crear uno nuevo. El contrato de la
+respuesta no cambia; no hay un campo con el motivo.
 
 ```json
 {

@@ -341,7 +341,12 @@ def shared_unit_windows(
     - el share es `active`, de tipo `vehicle`, y su vigencia efectiva —la
       menor entre team, membresía de quien comparte y share
       (`team_share_service.effective_expires_at`)— no ha vencido;
-    - la unidad no está borrada.
+    - la unidad no está borrada;
+    - quien comparte sigue siendo `owner` con membresía `ACTIVE` en la
+      organización actual de la unidad (la regla de `User.is_owner_of`). El
+      `before_flush` ya marca `revoked` el share cuando A pierde ese derecho
+      (NEXUS-S3-05b3); este filtro es defensa en profundidad ante cambios
+      hechos sin el ORM (un UPDATE directo a `units` u `organization_users`).
 
     Lo que el viewer comparte él mismo no cuenta: si es suyo, lo ve por
     derecho propio, y si perdió ese derecho, compartirlo consigo mismo no puede
@@ -353,9 +358,15 @@ def shared_unit_windows(
     hay). No hay historial de pausas: un share reactivado cubre también el
     tiempo que estuvo pausado.
     """
+    from sqlalchemy import exists
     from sqlalchemy.orm import aliased
 
     from app.models.organization import Organization
+    from app.models.organization_user import (
+        MembershipStatus,
+        OrganizationRole,
+        OrganizationUser,
+    )
     from app.models.team import Team, TeamMember, TeamShare
     from app.schemas.team import ShareSourceType, ShareStatus, TeamStatus
     from app.services.team_membership_filters import active_member_filter
@@ -367,6 +378,14 @@ def shared_unit_windows(
     moment = now or datetime.now(timezone.utc)
     viewer = aliased(TeamMember)
     sharer = aliased(TeamMember)
+    # EXISTS correlacionado y no JOIN: un JOIN duplicaría filas si hubiera
+    # varias membresías que casan; aquí solo importa que exista una.
+    sharer_es_owner = exists().where(
+        OrganizationUser.organization_id == Unit.organization_id,
+        OrganizationUser.user_id == sharer.user_id,
+        OrganizationUser.role == OrganizationRole.OWNER.value,
+        OrganizationUser.status == MembershipStatus.ACTIVE.value,
+    )
 
     rows = (
         db.query(TeamShare, Team, sharer, viewer.joined_at, viewer.expires_at)
@@ -386,6 +405,7 @@ def shared_unit_windows(
             TeamShare.status == ShareStatus.ACTIVE.value,
             TeamShare.source_type == ShareSourceType.VEHICLE.value,
             Unit.deleted_at.is_(None),
+            sharer_es_owner,
         )
         .all()
     )

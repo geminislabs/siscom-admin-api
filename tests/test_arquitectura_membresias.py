@@ -120,6 +120,19 @@ CONSULTAS_SIN_FILTRO_PERMITIDAS: dict[tuple[str, str], ExcepcionConsulta] = {
         ),
     ),
     (
+        "app/services/session_revocation.py",
+        "_revocar_shares_sin_derecho",
+    ): ExcepcionConsulta(
+        consultas=1,
+        justificacion=(
+            "NEXUS-S3-05b3: en before_flush une team_shares con team.members "
+            "solo para resolver el user_id del sharer de cada share no "
+            "revocado y evaluar si pierde el derecho sobre la unidad. No decide "
+            "acceso de nadie: revocar el share de una membresía ya terminada "
+            "es inofensivo, y dejarlo fuera dejaría un share vivo sin revocar."
+        ),
+    ),
+    (
         "app/db/migrations/versions/049_membresias_terminadas.py",
         "comprobar_que_se_puede_revertir",
     ): ExcepcionConsulta(

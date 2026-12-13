@@ -13,6 +13,7 @@ import pytest
 from app.models.account import Account
 from app.models.device import Device
 from app.models.organization import Organization
+from app.models.organization_user import OrganizationRole, OrganizationUser
 from app.models.team import Team, TeamMember, TeamShare
 from app.models.unit import Unit
 from app.models.unit_device import UnitDevice
@@ -63,6 +64,15 @@ def escena(db_session, test_account_data, test_organization_data, test_user_data
     db = db_session
     org = test_organization_data
     sharer = _user(db, org.id, "sharer")
+    # Quien comparte es `owner` ACTIVE de la organización de la unidad: es lo
+    # que exige `can_share_unit` y lo que vuelve a exigir `shared_unit_windows`
+    # (NEXUS-S3-05b3).
+    membresia_sharer = OrganizationUser(
+        organization_id=org.id,
+        user_id=sharer.id,
+        role=OrganizationRole.OWNER.value,
+    )
+    db.add(membresia_sharer)
     vencido = _user(db, org.id, "vencido")
 
     unidad = Unit(id=uuid4(), organization_id=org.id, name="Compartida")
@@ -136,6 +146,7 @@ def escena(db_session, test_account_data, test_organization_data, test_user_data
         "team_ajeno": team_ajeno,
         "unidad": unidad,
         "share": share,
+        "membresia_sharer": membresia_sharer,
     }
 
 

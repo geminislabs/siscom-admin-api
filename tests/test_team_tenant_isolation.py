@@ -4,22 +4,26 @@ Una invitación y los permisos de gestión de un team quedan atados a la cuenta
 comercial dueña del team. Ningún token ni rol sirve desde otra cuenta.
 """
 
+import json
 from datetime import timedelta
 from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException, status
+from sqlalchemy import select
 
 from app.api.deps import get_current_user_full, get_team_rules_kafka_producer
 from app.main import app
 from app.models.account import Account
+from app.models.device import Device
 from app.models.organization import Organization
 from app.models.organization_user import (
     MembershipStatus,
     OrganizationRole,
     OrganizationUser,
 )
+from app.models.revocation_outbox import RevocationOutbox
 from app.models.team import (
     MembershipEndReason,
     Team,
@@ -28,9 +32,25 @@ from app.models.team import (
     TeamShare,
 )
 from app.models.unit import Unit
+from app.models.unit_device import UnitDevice
 from app.models.user import User
+from app.services import session_revocation
+from app.services.access_control import ACCESS_SHARED, ScopeSubject
+from app.services.data_token_issuance import issue_for_subject
+from app.services.scope_store import ScopeStore, revoked_key, scope_keys
+from app.services.session_revocation import (
+    _ORGANIZACIONES,
+    _OUTBOX_IDS,
+    _OUTBOX_POR_SHARE,
+    _SHARES_REESCRIBIR,
+    _SHARES_REVOCAR,
+    _UNIDADES,
+    _USUARIOS,
+)
 from app.services.team_service import TENANT_MISMATCH, TeamService
+from app.utils.data_token import DataTokenIssuer, generate_ed25519_keypair_b64
 from app.utils.datetime import utcnow
+from tests.test_scope_store import INDEX_SECRET, FakeValkey
 
 
 @pytest.fixture
@@ -587,6 +607,405 @@ def test_owner_de_otra_marca_no_ve_shareable_units_del_team(
     assert str(unit_x.id) not in res.text
     assert str(unit_y.id) not in res.text
     assert "Unidad de" not in res.text
+
+
+# --- Revocación por pérdida de derecho entre marcas (NEXUS-S3-05b3, T9) ---
+
+
+@pytest.fixture
+def _dos_marcas_valkey(monkeypatch):
+    """Store en memoria y emisor de data tokens para el test de aislamiento T9."""
+    session_revocation.registrar()
+    private_key, _ = generate_ed25519_keypair_b64()
+    monkeypatch.setattr(
+        "app.utils.data_token.settings.DATA_TOKEN_PRIVATE_KEY_B64", private_key
+    )
+    monkeypatch.setattr(
+        "app.services.scope_store.settings.DATA_TOKEN_INDEX_SECRET_B64", INDEX_SECRET
+    )
+    fake_valkey = FakeValkey()
+    scope_store = ScopeStore(fake_valkey)
+    anterior = session_revocation._fabrica_de_store
+    session_revocation.usar_store(lambda: scope_store)
+    try:
+        yield fake_valkey, scope_store, DataTokenIssuer()
+    finally:
+        session_revocation.usar_store(anterior)
+
+
+def _crear_viewer_en_cuenta(db_session, account_id, etiqueta: str):
+    org = Organization(
+        id=uuid4(),
+        account_id=account_id,
+        name=f"Org {etiqueta}",
+        status="ACTIVE",
+    )
+    db_session.add(org)
+    db_session.flush()
+    viewer = User(
+        id=uuid4(),
+        default_organization_id=org.id,
+        cognito_sub=f"viewer-{etiqueta}-{uuid4()}",
+        email=f"viewer-{etiqueta}-{uuid4().hex[:8]}@test.com",
+        full_name=f"Viewer {etiqueta}",
+    )
+    db_session.add(viewer)
+    db_session.flush()
+    db_session.add(
+        OrganizationUser(
+            organization_id=org.id,
+            user_id=viewer.id,
+            role=OrganizationRole.OWNER.value,
+            status=MembershipStatus.ACTIVE.value,
+        )
+    )
+    return viewer, org
+
+
+def _crear_unidad_con_device(db_session, org_id, nombre: str, imei: str, assigned_at):
+    unidad = Unit(id=uuid4(), organization_id=org_id, name=nombre)
+    device = Device(device_id=imei, status="asignado")
+    db_session.add_all([unidad, device])
+    db_session.flush()
+    db_session.add(
+        UnitDevice(
+            unit_id=unidad.id,
+            device_id=device.device_id,
+            assigned_at=assigned_at,
+        )
+    )
+    return unidad, device
+
+
+def _crear_team_con_share(
+    db_session, account_id, nombre: str, sharer, viewer, unidad, ahora
+):
+    team = Team(
+        id=uuid4(),
+        account_id=account_id,
+        name=nombre,
+        type="family",
+        status="ACTIVE",
+    )
+    db_session.add(team)
+    db_session.flush()
+    m_sharer = TeamMember(
+        id=uuid4(),
+        team_id=team.id,
+        user_id=sharer.id,
+        role="OWNER",
+        joined_at=ahora - timedelta(days=30),
+    )
+    m_viewer = TeamMember(
+        id=uuid4(),
+        team_id=team.id,
+        user_id=viewer.id,
+        role="MEMBER",
+        joined_at=ahora - timedelta(days=30),
+    )
+    db_session.add_all([m_sharer, m_viewer])
+    db_session.flush()
+    share = TeamShare(
+        id=uuid4(),
+        team_id=team.id,
+        member_id=m_sharer.id,
+        source_type="vehicle",
+        unit_id=unidad.id,
+        status="active",
+        expires_at=ahora + timedelta(days=5),
+        created_at=ahora - timedelta(days=1),
+        updated_at=ahora - timedelta(days=1),
+    )
+    db_session.add(share)
+    return team, m_sharer, m_viewer, share
+
+
+@pytest.fixture
+def _escena_dos_marcas(
+    db_session, test_account_data, test_organization_data, test_user_data
+):
+    """A es OWNER de unidades en dos marcas distintas y comparte en dos teams
+    de cada marca (inv-92f86dc3)."""
+    db = db_session
+    ahora = utcnow()
+    usuario_a = test_user_data
+
+    # Marca 1: cuenta comercial principal del fixture.
+    account_1 = test_account_data
+    org_1 = test_organization_data
+    memb_a_m1 = (
+        db.query(OrganizationUser)
+        .filter(
+            OrganizationUser.organization_id == org_1.id,
+            OrganizationUser.user_id == usuario_a.id,
+        )
+        .one()
+    )
+    org_1_otra = Organization(
+        id=uuid4(),
+        account_id=account_1.id,
+        name="Org Marca 1 Sin Owner A",
+        status="ACTIVE",
+    )
+    db.add(org_1_otra)
+    db.flush()
+
+    unidad_1, device_1 = _crear_unidad_con_device(
+        db, org_1.id, "Unidad Marca 1", "710000000000001", ahora - timedelta(days=30)
+    )
+    b1a, org_b1a = _crear_viewer_en_cuenta(db, account_1.id, "m1a")
+    b1b, org_b1b = _crear_viewer_en_cuenta(db, account_1.id, "m1b")
+    team_1a, m_a_1a, _, share_1a = _crear_team_con_share(
+        db, account_1.id, "Team Marca 1 A", usuario_a, b1a, unidad_1, ahora
+    )
+    team_1b, m_a_1b, _, share_1b = _crear_team_con_share(
+        db, account_1.id, "Team Marca 1 B", usuario_a, b1b, unidad_1, ahora
+    )
+
+    # Marca 2: segunda cuenta comercial donde A también es OWNER ACTIVE.
+    account_2 = Account(id=uuid4(), name="Segunda Marca", status="ACTIVE")
+    db.add(account_2)
+    db.flush()
+    org_2 = Organization(
+        id=uuid4(),
+        account_id=account_2.id,
+        name="Org Marca 2",
+        status="ACTIVE",
+    )
+    db.add(org_2)
+    db.flush()
+    memb_a_m2 = OrganizationUser(
+        organization_id=org_2.id,
+        user_id=usuario_a.id,
+        role=OrganizationRole.OWNER.value,
+        status=MembershipStatus.ACTIVE.value,
+    )
+    db.add(memb_a_m2)
+    db.flush()
+
+    unidad_2, device_2 = _crear_unidad_con_device(
+        db, org_2.id, "Unidad Marca 2", "720000000000002", ahora - timedelta(days=30)
+    )
+    b2a, org_b2a = _crear_viewer_en_cuenta(db, account_2.id, "m2a")
+    b2b, org_b2b = _crear_viewer_en_cuenta(db, account_2.id, "m2b")
+    team_2a, m_a_2a, _, share_2a = _crear_team_con_share(
+        db, account_2.id, "Team Marca 2 A", usuario_a, b2a, unidad_2, ahora
+    )
+    team_2b, m_a_2b, _, share_2b = _crear_team_con_share(
+        db, account_2.id, "Team Marca 2 B", usuario_a, b2b, unidad_2, ahora
+    )
+
+    db.commit()
+    for obj in (
+        memb_a_m1,
+        memb_a_m2,
+        unidad_1,
+        device_1,
+        unidad_2,
+        device_2,
+        share_1a,
+        share_1b,
+        share_2a,
+        share_2b,
+    ):
+        db.refresh(obj)
+    for clave in (
+        _USUARIOS,
+        _UNIDADES,
+        _ORGANIZACIONES,
+        _SHARES_REVOCAR,
+        _SHARES_REESCRIBIR,
+        _OUTBOX_IDS,
+        _OUTBOX_POR_SHARE,
+    ):
+        db.info.pop(clave, None)
+
+    return {
+        "a": usuario_a,
+        "org_1": org_1,
+        "org_1_otra": org_1_otra,
+        "memb_a_m1": memb_a_m1,
+        "unidad_1": unidad_1,
+        "device_1": device_1,
+        "b1a": b1a,
+        "org_b1a": org_b1a,
+        "b1b": b1b,
+        "org_b1b": org_b1b,
+        "team_1a": team_1a,
+        "m_a_1a": m_a_1a,
+        "share_1a": share_1a,
+        "team_1b": team_1b,
+        "m_a_1b": m_a_1b,
+        "share_1b": share_1b,
+        "org_2": org_2,
+        "memb_a_m2": memb_a_m2,
+        "unidad_2": unidad_2,
+        "device_2": device_2,
+        "b2a": b2a,
+        "org_b2a": org_b2a,
+        "b2b": b2b,
+        "org_b2b": org_b2b,
+        "team_2a": team_2a,
+        "m_a_2a": m_a_2a,
+        "share_2a": share_2a,
+        "team_2b": team_2b,
+        "m_a_2b": m_a_2b,
+        "share_2b": share_2b,
+    }
+
+
+def _emitir_token_viewer(db_session, viewer, org, scope_store, issuer):
+    return issue_for_subject(
+        db_session,
+        subject=ScopeSubject(organization_id=org.id, viewer_id=viewer.id),
+        subject_id=viewer.id,
+        issuer=issuer,
+        store=scope_store,
+    )
+
+
+def _assert_ve_unidad_compartida(fake_valkey, scope_ref, unidad, device) -> None:
+    dev_key, unit_key = scope_keys(scope_ref)
+    assert dev_key in fake_valkey.hashes
+    assert unit_key in fake_valkey.hashes
+    assert str(unidad.unit_ref) in fake_valkey.hashes[unit_key]
+    assert (
+        json.loads(fake_valkey.hashes[unit_key][str(unidad.unit_ref)])["access"]
+        == ACCESS_SHARED
+    )
+    assert str(device.device_ref) in fake_valkey.hashes[dev_key]
+
+
+def _assert_no_ve_unidad(fake_valkey, scope_ref, unidad, device) -> None:
+    dev_key, unit_key = scope_keys(scope_ref)
+    assert str(unidad.unit_ref) not in fake_valkey.hashes.get(unit_key, {})
+    assert str(device.device_ref) not in fake_valkey.hashes.get(dev_key, {})
+
+
+_PERDIDAS_EN_MARCA_1 = [
+    pytest.param(
+        lambda _db, e: setattr(e["unidad_1"], "deleted_at", utcnow()),
+        id="soft-delete-unidad-m1",
+    ),
+    pytest.param(
+        lambda _db, e: setattr(e["unidad_1"], "organization_id", e["org_1_otra"].id),
+        id="reasignar-org-sin-owner-m1",
+    ),
+    pytest.param(
+        lambda _db, e: setattr(e["unidad_1"], "organization_id", e["org_2"].id),
+        id="reasignar-unidad-a-otra-marca",
+    ),
+    pytest.param(
+        lambda _db, e: setattr(e["memb_a_m1"], "role", OrganizationRole.MEMBER.value),
+        id="rol-owner-a-member-m1",
+    ),
+    pytest.param(
+        lambda _db, e: setattr(
+            e["memb_a_m1"], "status", MembershipStatus.INACTIVE.value
+        ),
+        id="membresia-inactiva-m1",
+    ),
+    pytest.param(
+        lambda db, e: db.delete(e["memb_a_m1"]),
+        id="delete-membresia-m1",
+    ),
+]
+
+
+@pytest.mark.parametrize("mutar", _PERDIDAS_EN_MARCA_1)
+def test_perdida_de_derecho_en_una_marca_no_revoca_ni_encola_otra_marca(
+    db_session,
+    _dos_marcas_valkey,
+    _escena_dos_marcas,
+    mutar,
+):
+    """NEXUS-S3-05b3 T9 (inv-92f86dc3): A es owner de unidades en dos marcas y
+    pierde el derecho en la primera. Solo los viewers de los teams de esa cuenta
+    reciben fila en `revocation_outbox` (`reason='unit_right_lost'`) y se
+    revocan; ningún viewer de la otra marca aparece en el outbox ni pierde su
+    sesión ni sus shares."""
+    fake_valkey, scope_store, issuer = _dos_marcas_valkey
+    e = _escena_dos_marcas
+
+    # Emitir data tokens previos para los viewers de ambas marcas.
+    tok_b1a = _emitir_token_viewer(
+        db_session, e["b1a"], e["org_b1a"], scope_store, issuer
+    )
+    tok_b1b = _emitir_token_viewer(
+        db_session, e["b1b"], e["org_b1b"], scope_store, issuer
+    )
+    tok_b2a = _emitir_token_viewer(
+        db_session, e["b2a"], e["org_b2a"], scope_store, issuer
+    )
+    tok_b2b = _emitir_token_viewer(
+        db_session, e["b2b"], e["org_b2b"], scope_store, issuer
+    )
+
+    for tok in (tok_b1a, tok_b1b):
+        _assert_ve_unidad_compartida(
+            fake_valkey, tok.scope_ref, e["unidad_1"], e["device_1"]
+        )
+    for tok in (tok_b2a, tok_b2b):
+        _assert_ve_unidad_compartida(
+            fake_valkey, tok.scope_ref, e["unidad_2"], e["device_2"]
+        )
+
+    # 1. Flush (antes del commit): el outbox contiene solo viewers de Marca 1.
+    mutar(db_session, e)
+    db_session.flush()
+
+    filas_outbox = db_session.execute(select(RevocationOutbox)).scalars().all()
+    viewers_en_outbox = {f.viewer_user_id for f in filas_outbox}
+    assert viewers_en_outbox == {e["b1a"].id, e["b1b"].id}
+    assert viewers_en_outbox.isdisjoint({e["b2a"].id, e["b2b"].id, e["a"].id})
+    assert len(filas_outbox) == 2
+    assert all(
+        f.reason == "unit_right_lost" and f.scope_ref is None for f in filas_outbox
+    )
+
+    revocados_info = db_session.info.get(_SHARES_REVOCAR, set())
+    assert revocados_info == {
+        (e["team_1a"].id, e["m_a_1a"].id, "unit_right_lost"),
+        (e["team_1b"].id, e["m_a_1b"].id, "unit_right_lost"),
+    }
+    assert all(
+        team_id not in {e["team_2a"].id, e["team_2b"].id}
+        for team_id, _, _ in revocados_info
+    )
+
+    # 2. Commit: Marca 1 revocada; Marca 2 intacta en Valkey y en base de datos.
+    db_session.commit()
+
+    assert db_session.execute(select(RevocationOutbox)).scalars().all() == []
+
+    for tok in (tok_b1a, tok_b1b):
+        dev_key, unit_key = scope_keys(tok.scope_ref)
+        assert dev_key not in fake_valkey.hashes
+        assert unit_key not in fake_valkey.hashes
+        assert fake_valkey.strings[revoked_key(tok.scope_ref)] == "unit_right_lost"
+
+    for tok in (tok_b2a, tok_b2b):
+        _assert_ve_unidad_compartida(
+            fake_valkey, tok.scope_ref, e["unidad_2"], e["device_2"]
+        )
+        assert revoked_key(tok.scope_ref) not in fake_valkey.strings
+
+    db_session.expire_all()
+    assert db_session.get(TeamShare, e["share_1a"].id).status == "revoked"
+    assert db_session.get(TeamShare, e["share_1b"].id).status == "revoked"
+    assert db_session.get(TeamShare, e["share_2a"].id).status == "active"
+    assert db_session.get(TeamShare, e["share_2b"].id).status == "active"
+
+    # Al reemitir: los viewers de Marca 1 pierden la unidad; los de Marca 2 la conservan.
+    for viewer, org in ((e["b1a"], e["org_b1a"]), (e["b1b"], e["org_b1b"])):
+        nuevo = _emitir_token_viewer(db_session, viewer, org, scope_store, issuer)
+        _assert_no_ve_unidad(fake_valkey, nuevo.scope_ref, e["unidad_1"], e["device_1"])
+
+    for viewer, org in ((e["b2a"], e["org_b2a"]), (e["b2b"], e["org_b2b"])):
+        nuevo = _emitir_token_viewer(db_session, viewer, org, scope_store, issuer)
+        _assert_ve_unidad_compartida(
+            fake_valkey, nuevo.scope_ref, e["unidad_2"], e["device_2"]
+        )
 
 
 # --- NEXUS-S3-05b2 T5: /suspend solo OWNER ---
