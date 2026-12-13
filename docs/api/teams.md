@@ -111,7 +111,7 @@ Reglas:
 
 ### GET /api/v1/teams
 
-Lista teams donde el usuario autenticado es miembro.
+Lista teams donde el usuario autenticado tiene membresía vigente (`active_member_filter()`). `member_count` cuenta únicamente los miembros vigentes.
 
 Query params:
 
@@ -199,7 +199,9 @@ Realiza eliminacion logica (`status = DELETED`).
 
 ### GET /api/v1/teams/{team_id}/members
 
-Permiso: miembro del team.
+Permiso: miembro vigente del team.
+
+Muestra **solo los miembros vigentes** del team (`active_member_filter()`: membresías sin `ended_at` y con `expires_at` nulo o futuro). Las membresías terminadas o vencidas se conservan en historial pero no aparecen en este listado.
 
 Response:
 
@@ -252,6 +254,11 @@ Reglas:
 - No se puede degradar al ultimo `OWNER`.
 - `expires_at` (futura) mueve la vigencia de la membresía; `clear_expires_at: true` la
   quita. No toca la invitación de origen. `ADMIN` no puede cambiar la de un `OWNER`.
+- Si la membresía ya fue terminada (`ended_at IS NOT NULL`), responde `404`.
+- Si la membresía está vencida (`expires_at <= now`), no se revive: se termina con
+  `ended_reason = "membership_expired"`, se revocan sus shares, se confirma la
+  transacción y responde `409` con `detail: "MEMBERSHIP_EXPIRED_REINVITE"`. Para
+  volver a darle acceso hay que reinvitar a la persona.
 
 ### DELETE /api/v1/teams/{team_id}/members/{member_id}
 
@@ -400,7 +407,7 @@ para enumerar teams ajenos. A diferencia del resto de operaciones de miembro
 
 ### GET /api/v1/teams/{team_id}/shares
 
-Permiso: cualquier miembro, desde la cuenta del team. Filtros: `member_id`, `status`.
+Permiso: cualquier miembro vigente, desde la cuenta del team. Muestra solo shares de miembros vigentes (`active_member_filter()`). Filtros: `member_id`, `status`.
 
 ```json
 {
@@ -576,15 +583,23 @@ Publico. Valida vigencia por:
 
 Requiere JWT.
 
-Flujo transaccional:
+Flujo en una sola transacción:
 
-1. Valida token hash y vigencia.
+1. Valida token hash y vigencia (`409 INVITE_ALREADY_USED` si ya agotó usos).
 2. Valida team `ACTIVE`.
-3. Valida que el usuario sea de la misma cuenta que el team; si no, `403
-   TENANT_MISMATCH` sin consumir la invitación.
-4. Inserta miembro con `invited_role`.
-5. Incrementa `used_count`.
-6. Si alcanza `max_uses`, desactiva invite.
+3. Valida que el usuario sea de la misma cuenta que el team (`B19`); si no,
+   `403 TENANT_MISMATCH` sin consumir la invitación.
+4. Busca membresía no terminada (`not_ended_filter()`):
+   - Si existe y está vigente: `409 ALREADY_MEMBER` idempotente sin incrementar
+     `used_count`.
+   - Si existe y está vencida: la termina con `ended_reason = "membership_expired"`
+     (revocando sus shares) antes de insertar la fila nueva, todo en la misma
+     transacción.
+5. Inserta la nueva membresía con `invited_role`.
+6. Incrementa `used_count` y, si alcanza `max_uses`, desactiva la invitación.
+7. Si ocurre un `IntegrityError` concurrente sobre el índice único parcial
+   `uq_team_members_active`, revierte la transacción y responde
+   `409 MEMBERSHIP_CONFLICT`.
 
 ## Emergency Events
 
@@ -634,7 +649,7 @@ Query params opcionales:
 
 ### GET /api/v1/internal/teams/{team_id}/snapshot
 
-Retorna snapshot de team, miembros, reglas y eventos activos.
+Retorna snapshot de team, miembros vigentes (`active_member_filter()`), reglas y eventos activos.
 
 ## Eventos Kafka
 

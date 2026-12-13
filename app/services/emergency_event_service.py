@@ -10,6 +10,7 @@ from app.models.team import EmergencyEvent, Team, TeamMember
 from app.models.user import User
 from app.schemas.emergency_event import EmergencyEventCreate
 from app.schemas.team import TeamRole
+from app.services.team_membership_filters import active_member_filter
 from app.utils.datetime import utcnow
 
 
@@ -50,10 +51,14 @@ class EmergencyEventService:
                 detail="El team no está activo",
             )
 
-        # Validar que usuario sea miembro
+        # Validar que usuario sea miembro vigente
         membership = (
             db.query(TeamMember)
-            .filter(TeamMember.team_id == team.id, TeamMember.user_id == user.id)
+            .filter(
+                TeamMember.team_id == team.id,
+                TeamMember.user_id == user.id,
+                active_member_filter(),
+            )
             .first()
         )
         if not membership:

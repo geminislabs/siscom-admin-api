@@ -62,6 +62,16 @@ def get_invite_info(token: str, db: Session = Depends(get_db)):
     "/{token}/accept",
     response_model=DataResponse[InviteAcceptOut],
     status_code=status.HTTP_201_CREATED,
+    responses={
+        409: {
+            "description": (
+                "Conflicto al aceptar la invitación: `ALREADY_MEMBER` (membresía "
+                "vigente, idempotente sin consumir la invitación), "
+                "`MEMBERSHIP_CONFLICT` (conflicto concurrente de unicidad) o "
+                "`INVITE_ALREADY_USED`."
+            )
+        }
+    },
 )
 def accept_invite(
     token: str,

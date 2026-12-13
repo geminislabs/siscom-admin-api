@@ -12,7 +12,7 @@ from app.main import app
 from app.models.account import Account
 from app.models.organization import Organization
 from app.models.organization_user import OrganizationRole, OrganizationUser
-from app.models.team import Team, TeamInvite, TeamMember
+from app.models.team import Team, TeamInvite, TeamMember, TeamShare
 from app.models.unit import Unit
 from app.models.unit_profile import UnitProfile
 from app.models.user import User
@@ -27,8 +27,10 @@ from app.services.team_share_service import (
     VEHICLE_SHARE_REQUIRES_ORG_OWNER,
     TeamShareService,
     can_share_unit,
+    effective_expires_at,
+    is_effective,
 )
-from app.utils.datetime import utcnow
+from app.utils.datetime import remaining_seconds, utcnow
 
 
 @pytest.fixture
@@ -693,27 +695,31 @@ def test_membresia_vencida_apaga_el_share(
     mock_kafka_producer,
 ):
     """El reloj del miembro corta el share aunque el share siga activo, y
-    quien sigue vigente en el team lo ve apagado."""
+    `GET /shares` (`active_member_filter()`) deja de exponerlo."""
     team_id = _create_team(authenticated_client)
     me = _my_member_id(authenticated_client, team_id, test_user_data.id)
     _join(authenticated_client, team_id, org_member, test_user_data)
-    _share(
+    res_share = _share(
         authenticated_client,
         team_id,
         me,
         source_type="vehicle",
         unit_id=str(test_unit_data.id),
     )
+    share_id = res_share.json()["data"]["id"]
     member = db_session.get(TeamMember, me)
     member.expires_at = utcnow() - timedelta(minutes=1)
     db_session.commit()
 
+    team = db_session.get(Team, team_id)
+    share = db_session.get(TeamShare, share_id)
+    assert share.status == "active"
+    assert is_effective(team, member, share) is False
+    assert remaining_seconds(effective_expires_at(team, member, share)) == 0
+
     _act_as(org_member)
     data = authenticated_client.get(f"/api/v1/teams/{team_id}/shares").json()["data"]
-    assert len(data) == 1
-    assert data[0]["status"] == "active"
-    assert data[0]["is_effective"] is False
-    assert data[0]["remaining_seconds"] == 0
+    assert data == []
 
 
 # --- Reloj de tres niveles (NEXUS-S3-02) ---

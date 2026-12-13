@@ -358,8 +358,8 @@ def shared_unit_windows(
     from app.models.organization import Organization
     from app.models.team import Team, TeamMember, TeamShare
     from app.schemas.team import ShareSourceType, ShareStatus, TeamStatus
+    from app.services.team_membership_filters import active_member_filter
     from app.services.team_share_service import effective_expires_at, is_effective
-    from app.utils.datetime import is_within
 
     if account_id is None:
         return {}
@@ -378,6 +378,8 @@ def shared_unit_windows(
         .filter(
             viewer.user_id == viewer_id,
             sharer.user_id != viewer_id,
+            active_member_filter(viewer, moment),
+            active_member_filter(sharer, moment),
             Team.account_id == account_id,
             Organization.account_id == Team.account_id,
             Team.status == TeamStatus.ACTIVE.value,
@@ -391,9 +393,6 @@ def shared_unit_windows(
     ventanas: Dict[UUID, List[TimeWindow]] = defaultdict(list)
     for share, team, miembro, viewer_joined_at, vence_viewer in rows:
         if not is_effective(team, miembro, share, moment):
-            continue
-        # La membresía del viewer tiene su propio reloj (NEXUS-S2-02).
-        if not is_within(vence_viewer, moment):
             continue
         candidatos = [
             m

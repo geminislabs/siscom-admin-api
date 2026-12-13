@@ -629,7 +629,13 @@ def test_inv_3f617d0b_los_listeners_previos_al_commit_no_escriben_en_valkey():
         n.name: n for n in ast.walk(ast.parse(fuente)) if isinstance(n, ast.FunctionDef)
     }
     prohibidas = _ESCRITURAS | {"_obtener_store", "rewrite_shared_windows"}
-    for nombre in ("_anotar_shares", "_encolar_en_outbox", "_anotar", "_descartar"):
+    for nombre in (
+        "_anotar_shares",
+        "_encolar_en_outbox",
+        "_encolar_membresias_en_outbox",
+        "_anotar",
+        "_descartar",
+    ):
         llamadas = {
             (
                 n.func.attr
@@ -668,10 +674,9 @@ def test_inv_3f617d0b_los_listeners_previos_al_commit_no_escriben_en_valkey():
 # inv-aa3bb2c7: las membresías y los shares no se borran
 # ---------------------------------------------------------------------------
 
-# `TeamService.remove_member` hace `db.delete(member)` desde antes de 05f
-# (sprint-4). Lo corrige 05b1 con `ended_at` (migración 051); cuando lo haga,
-# esta entrada sobra y el test lo exige.
-_DELETES_HEREDADOS = {("services/team_service.py", "remove_member")}
+# NEXUS-S3-05b1 eliminó el último `db.delete(member)` heredado (`remove_member`):
+# no se admite ningún borrado físico sobre `team.members` ni `team.team_shares`.
+_DELETES_HEREDADOS: set[tuple[str, str]] = set()
 
 _SQL_DELETE = re.compile(
     r"DELETE\s+FROM\s+(?:team\s*\.\s*)?team_(?:members|shares)\b", re.IGNORECASE

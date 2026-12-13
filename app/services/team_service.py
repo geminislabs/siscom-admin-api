@@ -11,10 +11,17 @@ from uuid import UUID
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.models.team import Team, TeamMember, TeamVisibilityRule
+from app.models.team import (
+    MembershipEndReason,
+    Team,
+    TeamMember,
+    TeamShare,
+    TeamVisibilityRule,
+)
 from app.models.user import User
 from app.schemas.team import (
     AccessMode,
+    ShareStatus,
     TeamCreate,
     TeamMemberUpdate,
     TeamRole,
@@ -23,6 +30,10 @@ from app.schemas.team import (
     TeamUpdate,
     VisibilityRuleCreate,
     VisibilityRuleUpdate,
+)
+from app.services.team_membership_filters import (
+    active_member_filter,
+    not_ended_filter,
 )
 from app.utils.datetime import is_within, utcnow
 
@@ -42,6 +53,7 @@ ADMIN_OR_OWNER_ROLES = {TeamRole.OWNER, TeamRole.ADMIN}
 # Código de error estable para cualquier intento de cruzar cuentas (marcas).
 TENANT_MISMATCH = "TENANT_MISMATCH"
 MEMBERSHIP_EXPIRED = "MEMBERSHIP_EXPIRED"
+MEMBERSHIP_EXPIRED_REINVITE = "MEMBERSHIP_EXPIRED_REINVITE"
 
 
 def _get_role_level(role: TeamRole) -> int:
@@ -217,27 +229,52 @@ class TeamService:
     def get_user_membership(
         db: Session, team_id: UUID, user_id: UUID
     ) -> Optional[TeamMember]:
+        """Membresía vigente (`active_member_filter()`) del usuario en el team."""
         return (
             db.query(TeamMember)
-            .filter(TeamMember.team_id == team_id, TeamMember.user_id == user_id)
+            .filter(
+                TeamMember.team_id == team_id,
+                TeamMember.user_id == user_id,
+                active_member_filter(),
+            )
+            .first()
+        )
+
+    @staticmethod
+    def get_not_ended_membership(
+        db: Session, team_id: UUID, user_id: UUID
+    ) -> Optional[TeamMember]:
+        """Membresía no terminada (`not_ended_filter()`) del usuario en el team.
+
+        La usan aceptar invitaciones y el PATCH de membresía para localizar
+        también una membresía vencida que aún no se ha terminado.
+        """
+        return (
+            db.query(TeamMember)
+            .filter(
+                TeamMember.team_id == team_id,
+                TeamMember.user_id == user_id,
+                not_ended_filter(),
+            )
             .first()
         )
 
     @staticmethod
     def require_membership(db: Session, team_id: UUID, user_id: UUID) -> TeamMember:
         member = TeamService.get_user_membership(db, team_id, user_id)
-        if not member:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="No eres miembro de este team",
-            )
-        # Reloj de la membresía (NEXUS-S3-02): vencida cuenta como no-miembro.
-        if not is_within(member.expires_at):
+        if member is not None:
+            return member
+        # Reloj de la membresía (NEXUS-S3-02): vencida sin terminar cuenta como
+        # no-miembro y conserva el código estable `MEMBERSHIP_EXPIRED`.
+        if TeamService.get_not_ended_membership(db, team_id, user_id) is not None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=MEMBERSHIP_EXPIRED,
             )
-        return member
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No eres miembro de este team",
+        )
 
     @staticmethod
     def require_role(
@@ -286,8 +323,8 @@ class TeamService:
         - el team no existe;
         - la cuenta (marca) de la organización activa del usuario no es la del
           team (`resolve_account_id`), de modo que nada cruza de marca;
-        - el usuario no tiene membresía en el team;
-        - la membresía está vencida (`is_within(member.expires_at)` es falso).
+        - el usuario no tiene membresía vigente en el team (no existe, terminó
+          o venció, según `active_member_filter()`).
 
         Un solo código para los cuatro casos: la respuesta no sirve para
         enumerar teams ajenos. No sustituye a `require_membership`, que sigue
@@ -301,11 +338,8 @@ class TeamService:
             raise not_found
         if TeamService.resolve_account_id(db, user.organization_id) != team.account_id:
             raise not_found
-        # TODO(nexus-s3-05b1): la migración 049 añade `ended_at` a team_members;
-        # cuando llegue, esta lectura pasa a usar active_member_filter() para
-        # que una membresía terminada también cuente como no miembro (404).
         member = TeamService.get_user_membership(db, team_id, user.id)
-        if member is None or not is_within(member.expires_at):
+        if member is None:
             raise not_found
         return team, member
 
@@ -319,7 +353,7 @@ class TeamService:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[tuple[Team, TeamMember, int]], int]:
-        """Lista teams donde el usuario es miembro. Retorna (items, total)."""
+        """Lista teams donde el usuario tiene membresía vigente. Retorna (items, total)."""
         from sqlalchemy import func
 
         member_count_subq = (
@@ -327,6 +361,7 @@ class TeamService:
                 TeamMember.team_id,
                 func.count(TeamMember.id).label("member_count"),
             )
+            .filter(active_member_filter())
             .group_by(TeamMember.team_id)
             .subquery()
         )
@@ -335,7 +370,7 @@ class TeamService:
             db.query(Team, TeamMember, member_count_subq.c.member_count)
             .join(TeamMember, Team.id == TeamMember.team_id)
             .outerjoin(member_count_subq, Team.id == member_count_subq.c.team_id)
-            .filter(TeamMember.user_id == user_id)
+            .filter(TeamMember.user_id == user_id, active_member_filter())
         )
 
         if not include_deleted:
@@ -449,9 +484,10 @@ class TeamService:
 
     @staticmethod
     def list_members(db: Session, team_id: UUID) -> list[TeamMember]:
+        """Lista solo los miembros vigentes del team (`active_member_filter()`)."""
         return (
             db.query(TeamMember)
-            .filter(TeamMember.team_id == team_id)
+            .filter(TeamMember.team_id == team_id, active_member_filter())
             .order_by(TeamMember.joined_at)
             .all()
         )
@@ -474,7 +510,21 @@ class TeamService:
         member: TeamMember,
         payload: TeamMemberUpdate,
         actor_role: TeamRole,
+        actor_id: Optional[UUID] = None,
     ) -> TeamMember:
+        if not is_within(member.expires_at, utcnow()):
+            TeamService.end_membership(
+                db,
+                member,
+                MembershipEndReason.MEMBERSHIP_EXPIRED,
+                actor_id=actor_id,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=MEMBERSHIP_EXPIRED_REINVITE,
+            )
+
         target_role = TeamRole(member.role)
 
         if payload.role is not None and payload.role != target_role:
@@ -484,6 +534,7 @@ class TeamService:
                     .filter(
                         TeamMember.team_id == member.team_id,
                         TeamMember.role == TeamRole.OWNER.value,
+                        active_member_filter(),
                     )
                     .count()
                 )
@@ -523,6 +574,47 @@ class TeamService:
         return member
 
     @staticmethod
+    def end_membership(
+        db: Session,
+        member: TeamMember,
+        reason: MembershipEndReason | str,
+        actor_id: Optional[UUID] = None,
+    ) -> TeamMember:
+        """Termina una membresía sin borrarla (NEXUS-S3-05b1, inv-aa3bb2c7).
+
+        Pone `ended_at=utcnow()` (naive UTC) y `ended_reason`, y pasa a
+        `'revoked'` los shares del miembro con `status != 'revoked'` vía ORM
+        para que `session_revocation` (`before_flush` → `revocation_outbox` →
+        `after_commit`) revoque tanto al miembro como a los viewers de sus
+        shares sin escribir nunca en Valkey desde aquí. Hace `flush` y no
+        `commit` (el commit es de quien lo llama). Idempotente: si `ended_at`
+        ya tiene valor, no hace nada.
+        """
+        reason_value = MembershipEndReason(reason).value
+        if member.ended_at is not None:
+            return member
+
+        now = utcnow()
+        # Consultar los shares antes de mutar `member` evita un autoflush
+        # intermedio y permite flushear todo junto en un solo `db.flush()`.
+        live_shares = (
+            db.query(TeamShare)
+            .filter(
+                TeamShare.team_id == member.team_id,
+                TeamShare.member_id == member.id,
+                TeamShare.status != ShareStatus.REVOKED.value,
+            )
+            .all()
+        )
+        member.ended_at = now
+        member.ended_reason = reason_value
+        for share in live_shares:
+            share.status = ShareStatus.REVOKED.value
+            share.updated_at = now
+        db.flush()
+        return member
+
+    @staticmethod
     def remove_member(
         db: Session, member: TeamMember, actor_id: UUID, actor_role: TeamRole
     ) -> None:
@@ -534,6 +626,7 @@ class TeamService:
                 .filter(
                     TeamMember.team_id == member.team_id,
                     TeamMember.role == TeamRole.OWNER.value,
+                    active_member_filter(),
                 )
                 .count()
             )
@@ -551,14 +644,25 @@ class TeamService:
                     detail="Un ADMIN no puede remover a un OWNER",
                 )
 
-        db.delete(member)
+        reason = (
+            MembershipEndReason.LEFT if is_self_removal else MembershipEndReason.REMOVED
+        )
+        TeamService.end_membership(db, member, reason, actor_id=actor_id)
         db.commit()
 
     @staticmethod
     def get_member_or_404(db: Session, team_id: UUID, member_id: UUID) -> TeamMember:
+        """Busca una membresía no terminada (`not_ended_filter()`).
+
+        Devuelve 404 si no existe o si ya fue terminada (`ended_at IS NOT NULL`).
+        """
         member = (
             db.query(TeamMember)
-            .filter(TeamMember.id == member_id, TeamMember.team_id == team_id)
+            .filter(
+                TeamMember.id == member_id,
+                TeamMember.team_id == team_id,
+                not_ended_filter(),
+            )
             .first()
         )
         if not member:

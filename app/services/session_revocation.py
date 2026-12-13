@@ -31,6 +31,11 @@ QUÉ ESTRECHA
   `after_commit` reclama esas filas con `vaciar_pendientes` y, si Valkey no
   responde, quedan para el siguiente vaciado — NEXUS-S3-05f). Alargarlo o
   quitarle la fecha reescribe la ventana en sitio sin revocar.
+- Una membresía de Teams termina (`team.members.ended_at` pasa de NULL a una
+  fecha — NEXUS-S3-05b1) → ese usuario (se anota en `before_flush` en
+  `usuarios` y además se inserta en `revocation_outbox` con `scope_ref` NULL
+  y `reason='membership_ended'` dentro de la misma transacción; el
+  `after_commit` reclama esa fila con `vaciar_pendientes`).
 
 "Quien veía la unidad" son sus concesiones en `user_units` más los owners
 activos de su organización (la de antes, si se movió).
@@ -61,7 +66,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import event, inspect, text
 from sqlalchemy.orm import Session, attributes
 
-from app.utils.datetime import as_naive_utc, utcnow
+from app.utils.datetime import as_naive_utc
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +87,10 @@ _OUTBOX_IDS = "revocacion_outbox_ids"
 # `(team_id, member_id, reason)` → [ids]. Una fila pertenece a un solo share
 # (si dos shares del flush comparten viewer y motivo, la fila es del primero).
 _OUTBOX_POR_SHARE = "revocacion_outbox_por_share"
+# Ids de `revocation_outbox` encolados en `before_flush` al terminar membresías
+# de Teams (`ended_at` pasa de NULL a una fecha): lista de `(id, user_id)`.
+_OUTBOX_MEMBRESIAS = "revocacion_outbox_membresias"
+_MOTIVO_MEMBRESIA_TERMINADA = "membership_ended"
 
 # Reintentos del `after_commit` al vaciar sus filas del outbox (NEXUS-S3-05f):
 # un intento y, si quedan pendientes, uno más tras cada espera (segundos).
@@ -281,54 +290,112 @@ def _clasificar_share(obj: Any) -> Optional[str]:
 
 
 def _anotar_shares(session: Session, _flush_context: Any, _instances: Any) -> None:
-    """`before_flush`: anota los `TeamShare` que estrechan o alargan.
+    """`before_flush`: anota los `TeamShare` que estrechan o alargan y las
+    membresías de Teams (`TeamMember`) que se terminan (`ended_at`: NULL → fecha).
 
     Se lee la historia antes de que el flush la consuma, y dentro de
     `no_autoflush` para no disparar otro flush.
 
-    Por cada share que **estrecha** en este flush se inserta, en la misma
-    sesión y por tanto en la misma transacción, una fila de
-    `revocation_outbox` por viewer (`_encolar_en_outbox`): si la transacción
-    se confirma, la revocación queda pendiente aunque Valkey falle justo
-    después; si se revierte, el rollback se lleva las filas. Los ids quedan en
-    `session.info[_OUTBOX_IDS]`.
+    - Por cada share que **estrecha** en este flush se inserta, en la misma
+      sesión y por tanto en la misma transacción, una fila de
+      `revocation_outbox` por viewer (`_encolar_en_outbox`).
+    - Por cada `TeamMember` cuyo `ended_at` pasa de NULL (o desconocido) a un
+      valor se añade `_clave_anterior(obj, "user_id")` a `usuarios` y se
+      inserta en `revocation_outbox` una fila con `viewer_user_id = ese
+      usuario`, `scope_ref = NULL` y `reason = 'membership_ended'`
+      (`_encolar_membresias_en_outbox`).
+
+    Si la transacción se confirma, las revocaciones quedan pendientes aunque
+    Valkey falle justo después; si se revierte, el rollback se lleva las filas.
+    Los ids quedan en `session.info[_OUTBOX_IDS]`.
 
     Dentro de la transacción **nunca** se escribe en Valkey (inv-3f617d0b): la
     escritura la hace el `after_commit` o el vaciado del outbox.
     """
-    from app.models.team import TeamShare
+    from app.models.team import TeamMember, TeamShare
 
+    usuarios: set[UUID] = session.info.setdefault(_USUARIOS, set())
     revocar: set[tuple[UUID, UUID, str]] = session.info.setdefault(
         _SHARES_REVOCAR, set()
     )
     reescribir: set[tuple[UUID, UUID]] = session.info.setdefault(
         _SHARES_REESCRIBIR, set()
     )
+    estaba_abierto = (None, _DESCONOCIDO)
     # Los que estrechan en ESTE flush (no los anotados en flushes anteriores,
     # que ya encolaron su fila). Se recogen primero: no se añade nada a la
     # sesión mientras se itera `session.dirty`.
     nuevos: list[tuple[UUID, UUID, str]] = []
+    miembros_terminados: list[UUID] = []
     with session.no_autoflush:
         for obj in list(session.dirty):
-            if not isinstance(obj, TeamShare):
-                continue
-            if not session.is_modified(obj, include_collections=False):
-                continue
-            accion = _clasificar_share(obj)
-            if accion is None:
-                continue
-            par = (_clave_anterior(obj, "team_id"), _clave_anterior(obj, "member_id"))
-            if accion == "rewrite":
-                reescribir.add(par)
-            else:
-                revocar.add((*par, accion))
-                nuevos.append((*par, accion))
+            if isinstance(obj, TeamShare):
+                if not session.is_modified(obj, include_collections=False):
+                    continue
+                accion = _clasificar_share(obj)
+                if accion is None:
+                    continue
+                par = (
+                    _clave_anterior(obj, "team_id"),
+                    _clave_anterior(obj, "member_id"),
+                )
+                if accion == "rewrite":
+                    reescribir.add(par)
+                else:
+                    revocar.add((*par, accion))
+                    nuevos.append((*par, accion))
+            elif isinstance(obj, TeamMember):
+                if not session.is_modified(obj, include_collections=False):
+                    continue
+                cambio_fin, fin_antes = _historia(obj, "ended_at")
+                if (
+                    cambio_fin
+                    and fin_antes in estaba_abierto
+                    and obj.ended_at is not None
+                ):
+                    user_id = _clave_anterior(obj, "user_id")
+                    if user_id is not None:
+                        usuarios.add(user_id)
+                        miembros_terminados.append(user_id)
         # Si el mismo share se revoca y se reescribe, gana revocar.
         revocados = {(team_id, member_id) for team_id, member_id, _ in revocar}
         reescribir -= revocados
 
         if nuevos:
             _encolar_en_outbox(session, nuevos)
+        if miembros_terminados:
+            _encolar_membresias_en_outbox(session, miembros_terminados)
+
+
+def _encolar_membresias_en_outbox(session: Session, user_ids: list[UUID]) -> None:
+    """Inserta en la sesión una fila de `revocation_outbox` por usuario cuya
+    membresía de team terminó en este flush (`reason='membership_ended'`,
+    `scope_ref=None`).
+
+    Corre desde `before_flush`, dentro de `no_autoflush`: los objetos añadidos
+    entran en este mismo flush y transacción. Aquí no se lee ni se escribe
+    Valkey (inv-3f617d0b).
+    """
+    from app.models.revocation_outbox import RevocationOutbox
+
+    ids: list[UUID] = session.info.setdefault(_OUTBOX_IDS, [])
+    outbox_membresias: list[tuple[UUID, UUID]] = session.info.setdefault(
+        _OUTBOX_MEMBRESIAS, []
+    )
+    ya_encolados = {uid for _, uid in outbox_membresias}
+    for user_id in sorted(set(user_ids), key=str):
+        if user_id in ya_encolados:
+            continue
+        ya_encolados.add(user_id)
+        fila = RevocationOutbox(
+            id=uuid4(),
+            scope_ref=None,
+            viewer_user_id=user_id,
+            reason=_MOTIVO_MEMBRESIA_TERMINADA,
+        )
+        session.add(fila)
+        ids.append(fila.id)
+        outbox_membresias.append((fila.id, user_id))
 
 
 def _encolar_en_outbox(session: Session, shares: list[tuple[UUID, UUID, str]]) -> None:
@@ -386,6 +453,7 @@ def _descartar(session: Session, *_args: Any) -> None:
         _SHARES_REESCRIBIR,
         _OUTBOX_IDS,
         _OUTBOX_POR_SHARE,
+        _OUTBOX_MEMBRESIAS,
     ):
         session.info.pop(clave, None)
 
@@ -476,17 +544,21 @@ def viewers_del_share(
     excluye a nadie —revocar de más es inofensivo— y nunca se mira otro team.
     Con `member_id=None` son todos los miembros del team.
 
-    - Para **revocar** (`solo_vigentes=False`) no se filtra por vigencia de la
-      membresía: un miembro vencido puede conservar un token emitido antes de
-      vencer, y revocar de más evita huecos en el límite.
+    - Para **revocar** (`solo_vigentes=False`) se filtran las membresías no
+      terminadas (`not_ended_filter`): un miembro vencido puede conservar un
+      token emitido antes de vencer, mientras que uno ya terminado se revocó al
+      cerrar su membresía.
     - Para **reescribir** (`solo_vigentes=True`) solo cuentan las membresías
-      vigentes (`expires_at` nulo o futuro): a nadie más le corresponde una
-      ventana nueva.
+      vigentes (`active_member_filter`): a nadie más le corresponde una ventana
+      nueva.
     """
     from sqlalchemy import select
 
     from app.models.team import TeamMember
-    from app.utils.datetime import is_within
+    from app.services.team_membership_filters import (
+        active_member_filter,
+        not_ended_filter,
+    )
 
     miembros = TeamMember.__table__
     sharer = None
@@ -496,17 +568,17 @@ def viewers_del_share(
                 miembros.c.id == member_id, miembros.c.team_id == team_id
             )
         ).scalar()
-    momento = now or utcnow()
+    filtro = (
+        active_member_filter(miembros, now)
+        if solo_vigentes
+        else not_ended_filter(miembros)
+    )
     return {
         user_id
-        for user_id, vence in conn.execute(
-            select(miembros.c.user_id, miembros.c.expires_at).where(
-                miembros.c.team_id == team_id
-            )
+        for (user_id,) in conn.execute(
+            select(miembros.c.user_id).where(miembros.c.team_id == team_id, filtro)
         )
-        if user_id is not None
-        and user_id != sharer
-        and (not solo_vigentes or is_within(vence, momento))
+        if user_id is not None and user_id != sharer
     }
 
 
@@ -748,13 +820,20 @@ def _revocar_lo_anotado(session: Session) -> None:
     shares_revocar = session.info.pop(_SHARES_REVOCAR, None) or set()
     shares_reescribir = session.info.pop(_SHARES_REESCRIBIR, None) or set()
     # Las filas ya están confirmadas: sus ids no se arrastran a la transacción
-    # siguiente de esta sesión; se reclaman ahora por share.
+    # siguiente de esta sesión; se reclaman ahora por share y por membresía.
     session.info.pop(_OUTBOX_IDS, None)
     outbox_por_share = session.info.pop(_OUTBOX_POR_SHARE, None) or {}
+    outbox_membresias = session.info.pop(_OUTBOX_MEMBRESIAS, None) or []
     if shares_revocar or shares_reescribir:
         _revocar_shares_anotados(
             session, shares_revocar, shares_reescribir, outbox_por_share
         )
+    if outbox_membresias:
+        _vaciar_outbox_membresias(session, outbox_membresias)
+        # Esos usuarios ya van cubiertos por su fila del outbox (que revoca
+        # todas sus sesiones con marca `:revoked = 'membership_ended'`, o queda
+        # pendiente para el siguiente vaciado si Valkey falló).
+        usuarios -= {uid for _, uid in outbox_membresias}
     if not (
         usuarios or unidades or organizaciones or orgs_apagadas or cuentas_apagadas
     ):
@@ -836,6 +915,68 @@ def _revocar_shares_anotados(
         )
         revocados.add((team_id, member_id))
     rewrite_shared_windows(set(reescribir) - revocados, bind=bind)
+
+
+def _vaciar_outbox_membresias(
+    session: Session,
+    filas: list[tuple[UUID, UUID]],
+) -> set[UUID]:
+    """Reclama en `after_commit` las filas de `revocation_outbox` que
+    `before_flush` insertó al terminar membresías (`reason='membership_ended'`).
+
+    Mismo protocolo que `revoke_shares_for`: nunca escribe directo en Valkey,
+    solo llama `vaciar_pendientes(ids=…, bind=…, medir_fallos=False)` con los
+    reintentos `REINTENTOS_ESPERAS`; si alguna queda pendiente tras agotar los
+    reintentos, se queda en el outbox, se loguea `revocation_marker_failed` y
+    se emite la métrica. Best effort: nunca propaga.
+    """
+    if not filas:
+        return set()
+
+    from app.services.revocation_outbox import vaciar_pendientes
+
+    por_id = dict(filas)
+    try:
+        bind = session.get_bind()
+    except Exception:
+        logger.exception("membership_revocation_failed")
+        return set()
+
+    restantes = list(por_id)
+    revocados: set[UUID] = set()
+    llamadas = 0
+    for espera in (None, *REINTENTOS_ESPERAS):
+        if espera is not None:
+            _dormir(espera)
+        llamadas += 1
+        try:
+            resultado = vaciar_pendientes(ids=restantes, bind=bind, medir_fallos=False)
+        except Exception as exc:
+            logger.warning(
+                "membership_revocation_retry",
+                extra={"extra_data": {"error": type(exc).__name__}},
+            )
+            continue
+        revocados |= {por_id[i] for i in resultado.aplicadas}
+        restantes = list(resultado.pendientes)
+        if not restantes:
+            return revocados
+
+    from app.observability.metrics import record_revocation_marker_failed
+
+    for fila_id in restantes:
+        logger.error(
+            "revocation_marker_failed",
+            extra={
+                "extra_data": {
+                    "viewer_user_id": str(por_id[fila_id]),
+                    "reason": _MOTIVO_MEMBRESIA_TERMINADA,
+                    "attempts": llamadas,
+                }
+            },
+        )
+        record_revocation_marker_failed(_MOTIVO_MEMBRESIA_TERMINADA)
+    return revocados
 
 
 # ---------------------------------------------------------------------------

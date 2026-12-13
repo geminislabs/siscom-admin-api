@@ -5,6 +5,7 @@ Esquema: team (PostgreSQL)
 """
 
 from datetime import datetime
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Optional
 from uuid import UUID
 
@@ -24,6 +25,24 @@ from sqlmodel import Field, Relationship, SQLModel
 
 if TYPE_CHECKING:
     pass
+
+
+class MembershipEndReason(str, Enum):
+    """Por qué terminó una membresía (NEXUS-S3-05b1, migración 049).
+
+    Las membresías no se borran: se terminan poniendo `ended_at` y
+    `ended_reason`. La lista es cerrada y la replica el CHECK
+    `ck_team_members_ended_reason`.
+    """
+
+    REMOVED = "removed"  # otro miembro te quita
+    LEFT = "left"  # te sales tú
+    MEMBERSHIP_EXPIRED = "membership_expired"  # reinvitación o PATCH de una vencida
+    TEAM_PURGED = "team_purged"  # suspender, vencer, borrar o depurar el team
+    USER_REMOVED = "user_removed"  # el usuario se desactiva o se borra
+
+
+_ENDED_REASON_SQL = ", ".join(f"'{r.value}'" for r in MembershipEndReason)
 
 
 class Team(SQLModel, table=True):
@@ -116,6 +135,25 @@ class TeamMember(SQLModel, table=True):
     __table_args__ = (
         Index("idx_team_members_team", "team_id"),
         Index("idx_team_members_user", "user_id"),
+        # Gemelo de la migración 049: el harness de tests construye desde esta
+        # metadata, así que las restricciones se declaran también aquí.
+        CheckConstraint(
+            f"ended_reason IS NULL OR ended_reason IN ({_ENDED_REASON_SQL})",
+            name="ck_team_members_ended_reason",
+        ),
+        CheckConstraint(
+            "(ended_at IS NULL) = (ended_reason IS NULL)",
+            name="ck_team_members_ended_coherencia",
+        ),
+        # Unicidad de miembro VIGENTE: las terminadas quedan de historial y
+        # una reinvitación crea una fila nueva (sustituye a uq_team_member).
+        Index(
+            "uq_team_members_active",
+            "team_id",
+            "user_id",
+            unique=True,
+            postgresql_where=text("ended_at IS NULL"),
+        ),
         {"schema": "team"},
     )
 
@@ -163,6 +201,16 @@ class TeamMember(SQLModel, table=True):
     expires_at: Optional[datetime] = Field(
         default=None,
         sa_column=Column(TIMESTAMP(timezone=True), nullable=True),
+    )
+    # Fin de la membresía (NEXUS-S3-05b1). NULL = no terminada. Naive (UTC),
+    # `TIMESTAMP WITHOUT TIME ZONE`; va siempre junto con `ended_reason`.
+    ended_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(TIMESTAMP(timezone=False), nullable=True),
+    )
+    ended_reason: Optional[str] = Field(
+        default=None,
+        sa_column=Column(Text, nullable=True),
     )
     member_metadata: dict[str, Any] = Field(
         default_factory=dict,
@@ -388,7 +436,9 @@ class TeamShare(SQLModel, table=True):
         default=None,
         sa_column=Column(
             PGUUID(as_uuid=True),
-            ForeignKey("units.id", ondelete="CASCADE"),
+            # RESTRICT (migración 049): borrar una unidad no se lleva el
+            # historial de shares; las unidades se dan de baja con deleted_at.
+            ForeignKey("units.id", ondelete="RESTRICT", name="fk_team_shares_unit"),
             nullable=True,
         ),
     )

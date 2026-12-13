@@ -20,7 +20,13 @@ from app.models.organization_user import (
     OrganizationRole,
     OrganizationUser,
 )
-from app.models.team import Team, TeamInvite, TeamMember, TeamShare
+from app.models.team import (
+    MembershipEndReason,
+    Team,
+    TeamInvite,
+    TeamMember,
+    TeamShare,
+)
 from app.models.unit import Unit
 from app.models.user import User
 from app.services.team_service import TENANT_MISMATCH, TeamService
@@ -178,6 +184,90 @@ def test_invitacion_owner_de_otra_marca_tambien_403(
     _act_as(outsider)
     res = authenticated_client.post(f"/api/v1/invites/{invite['token']}/accept")
     assert res.status_code == status.HTTP_403_FORBIDDEN
+
+
+def test_aceptar_invitacion_otra_marca_con_membresia_vencida_responde_403_sin_mutar(
+    authenticated_client, db_session, outsider, mock_kafka_producer
+):
+    """B19 (NEXUS-S3-05b1 T7): un usuario de otra marca, incluso con una
+    membresía legada vencida en el team, recibe 403 TENANT_MISMATCH antes de
+    terminar la membresía, crear una nueva o consumir la invitación."""
+    team_id = _create_team(authenticated_client)
+    invite = _create_invite(authenticated_client, team_id)
+    legacy = _insert_legacy_member(db_session, team_id, outsider)
+    legacy.expires_at = utcnow() - timedelta(minutes=5)
+    db_session.commit()
+
+    _act_as(outsider)
+    res = authenticated_client.post(f"/api/v1/invites/{invite['token']}/accept")
+
+    assert res.status_code == status.HTTP_403_FORBIDDEN
+    assert res.json()["detail"] == TENANT_MISMATCH
+
+    db_session.refresh(legacy)
+    assert legacy.ended_at is None
+    assert legacy.ended_reason is None
+    rows = (
+        db_session.query(TeamMember)
+        .filter(TeamMember.team_id == team_id, TeamMember.user_id == outsider.id)
+        .all()
+    )
+    assert len(rows) == 1
+
+    db_invite = db_session.get(TeamInvite, invite["id"])
+    db_session.refresh(db_invite)
+    assert db_invite.used_count == 0
+    assert db_invite.is_active is True
+    event_types = [
+        c.args[0]["event_type"]
+        for c in mock_kafka_producer.publish_team_event.call_args_list
+    ]
+    assert "TEAM_MEMBER_JOINED" not in event_types
+
+
+@pytest.mark.parametrize("estado_previo", ["terminada", "vigente"])
+def test_aceptar_invitacion_otra_marca_b19_con_membresia_previa_responde_403(
+    authenticated_client,
+    db_session,
+    outsider,
+    mock_kafka_producer,
+    estado_previo,
+):
+    """B19 (NEXUS-S3-05b1 T10): un usuario de otra marca recibe siempre
+    403 TENANT_MISMATCH al aceptar una invitación, tanto si tiene una membresía
+    legada ya terminada (que `not_ended_filter()` permitiría reingresar en la
+    misma marca) como si tiene una vigente (no filtra 409 ALREADY_MEMBER)."""
+    team_id = _create_team(authenticated_client)
+    invite = _create_invite(authenticated_client, team_id)
+    legacy = _insert_legacy_member(db_session, team_id, outsider)
+    if estado_previo == "terminada":
+        legacy.ended_at = utcnow() - timedelta(minutes=5)
+        legacy.ended_reason = MembershipEndReason.REMOVED.value
+        db_session.commit()
+
+    _act_as(outsider)
+    res = authenticated_client.post(f"/api/v1/invites/{invite['token']}/accept")
+
+    assert res.status_code == status.HTTP_403_FORBIDDEN
+    assert res.json()["detail"] == TENANT_MISMATCH
+
+    rows = (
+        db_session.query(TeamMember)
+        .filter(TeamMember.team_id == team_id, TeamMember.user_id == outsider.id)
+        .all()
+    )
+    assert len(rows) == 1
+    assert rows[0].id == legacy.id
+
+    db_invite = db_session.get(TeamInvite, invite["id"])
+    db_session.refresh(db_invite)
+    assert db_invite.used_count == 0
+    assert db_invite.is_active is True
+    event_types = [
+        c.args[0]["event_type"]
+        for c in mock_kafka_producer.publish_team_event.call_args_list
+    ]
+    assert "TEAM_MEMBER_JOINED" not in event_types
 
 
 # --- Integración: permisos de gestión desde otra marca ---

@@ -184,7 +184,12 @@ def test_ids_vacio_no_hace_nada(db_session):
 
 
 def test_motivos_definidos_en_el_servicio():
-    assert set(revocation_outbox.MOTIVOS) == {"paused", "revoked", "shortened"}
+    assert set(revocation_outbox.MOTIVOS) == {
+        "paused",
+        "revoked",
+        "shortened",
+        "membership_ended",
+    }
 
 
 def test_aplicar_fila_solo_la_llama_vaciar_pendientes():

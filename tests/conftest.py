@@ -401,7 +401,7 @@ def eventos_de_control():
 class _GrabadorDeRevocaciones(list):
     """Store que anota a quién se le revocó la sesión en vez de hablar con Valkey."""
 
-    def revoke_all_for_subject(self, subject_id, purpose=None):
+    def revoke_all_for_subject(self, subject_id, purpose=None, *, mark_revoked=None):
         self.append(subject_id)
         return []
 

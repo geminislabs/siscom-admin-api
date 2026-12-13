@@ -28,8 +28,8 @@ logger = logging.getLogger(__name__)
 
 # Motivos válidos de una fila. La base no tiene CHECK (migración 050): las
 # historias que añadan motivos (05b1, 05b2, 05b3) los añaden aquí, sin migrar.
-Motivo = Literal["paused", "revoked", "shortened"]
-MOTIVOS: tuple[str, ...] = ("paused", "revoked", "shortened")
+Motivo = Literal["paused", "revoked", "shortened", "membership_ended"]
+MOTIVOS: tuple[str, ...] = ("paused", "revoked", "shortened", "membership_ended")
 
 # `last_error` guarda solo el tipo de la excepción, nunca su mensaje: el de un
 # cliente de Valkey o de red puede llevar host, puerto o credenciales.

@@ -21,7 +21,7 @@ from typing import Optional
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, exists
+from sqlalchemy import and_, exists, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -44,6 +44,7 @@ from app.schemas.team import (
     TeamShareUpdate,
     TeamStatus,
 )
+from app.services.team_membership_filters import active_member_filter
 from app.services.team_service import (
     ADMIN_OR_OWNER_ROLES,
     MEMBERSHIP_EXPIRED,
@@ -90,6 +91,8 @@ def is_effective(
         return False
     if share.source_type != ShareSourceType.VEHICLE.value:
         return False
+    if member.ended_at is not None:
+        return False
     return is_within(effective_expires_at(team, member, share), now)
 
 
@@ -119,10 +122,15 @@ def can_share_unit(db: Session, team: Team, user: User, unit: Optional[Unit]) ->
 class TeamShareService:
     @staticmethod
     def _live_shares(db: Session, team_id: UUID, member_id: UUID):
-        return db.query(TeamShare).filter(
-            TeamShare.team_id == team_id,
-            TeamShare.member_id == member_id,
-            TeamShare.status != ShareStatus.REVOKED.value,
+        return (
+            db.query(TeamShare)
+            .join(TeamMember, TeamMember.id == TeamShare.member_id)
+            .filter(
+                TeamShare.team_id == team_id,
+                TeamShare.member_id == member_id,
+                TeamShare.status != ShareStatus.REVOKED.value,
+                active_member_filter(),
+            )
         )
 
     @staticmethod
@@ -169,12 +177,23 @@ class TeamShareService:
         POST no puedan divergir aunque la consulta y la regla cambien por
         separado. Las organizaciones vienen en la misma consulta, así que ese
         filtro no consulta la base por fila (no hay N+1)."""
-        share_vivo = exists().where(
-            and_(
+        es_miembro_activo = exists(
+            select(1).where(
+                TeamMember.team_id == team.id,
+                TeamMember.user_id == user.id,
+                active_member_filter(),
+            )
+        )
+        share_vivo = exists(
+            select(1)
+            .select_from(TeamShare)
+            .join(TeamMember, TeamMember.id == TeamShare.member_id)
+            .where(
                 TeamShare.team_id == team.id,
                 TeamShare.unit_id == Unit.id,
                 TeamShare.source_type == ShareSourceType.VEHICLE.value,
                 TeamShare.status != ShareStatus.REVOKED.value,
+                active_member_filter(),
             )
         )
         rows = (
@@ -194,6 +213,7 @@ class TeamShareService:
             .filter(
                 Unit.deleted_at.is_(None),
                 Organization.account_id == team.account_id,
+                es_miembro_activo,
                 ~share_vivo,
             )
             .order_by(Unit.name, Unit.id)
@@ -215,7 +235,7 @@ class TeamShareService:
         query = (
             db.query(TeamShare, TeamMember)
             .join(TeamMember, TeamMember.id == TeamShare.member_id)
-            .filter(TeamShare.team_id == team_id)
+            .filter(TeamShare.team_id == team_id, active_member_filter())
         )
         if member_id is not None:
             query = query.filter(TeamShare.member_id == member_id)
@@ -259,8 +279,23 @@ class TeamShareService:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail=SHARE_REQUIRES_SELF
             )
-        # Reloj de la membresía: vencida cuenta como no-miembro.
-        if not is_within(member.expires_at):
+        # Reloj y estado de la membresía: terminada o vencida cuenta como
+        # no-miembro (`active_member_filter()`).
+        active_member = (
+            db.query(TeamMember)
+            .filter(
+                TeamMember.id == member.id,
+                TeamMember.team_id == team.id,
+                active_member_filter(),
+            )
+            .first()
+        )
+        if active_member is None:
+            if member.ended_at is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No eres miembro de este team",
+                )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail=MEMBERSHIP_EXPIRED
             )
@@ -316,9 +351,37 @@ class TeamShareService:
                 status_code=status.HTTP_409_CONFLICT, detail=SHARE_REVOKED
             )
 
-        owner_member = db.get(TeamMember, share.member_id)
+        # Defensa en profundidad: el actor debe tener membresía vigente.
+        active_actor = (
+            db.query(TeamMember)
+            .filter(
+                TeamMember.id == actor_member.id,
+                TeamMember.team_id == team.id,
+                active_member_filter(),
+            )
+            .first()
+        )
+        if active_actor is None:
+            if actor_member.ended_at is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No eres miembro de este team",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=MEMBERSHIP_EXPIRED
+            )
+
+        owner_member = (
+            db.query(TeamMember)
+            .filter(
+                TeamMember.id == share.member_id,
+                TeamMember.team_id == team.id,
+                active_member_filter(),
+            )
+            .first()
+        )
         is_sharer = owner_member is not None and owner_member.user_id == actor.id
-        is_manager = TeamRole(actor_member.role) in ADMIN_OR_OWNER_ROLES
+        is_manager = TeamRole(active_actor.role) in ADMIN_OR_OWNER_ROLES
 
         if not is_sharer:
             if not is_manager:

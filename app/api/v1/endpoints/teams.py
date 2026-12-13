@@ -243,7 +243,7 @@ def list_teams(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=100),
 ):
-    """Lista teams donde el usuario es miembro."""
+    """Lista teams donde el usuario tiene membresía vigente."""
     items, total = TeamService.list_user_teams(
         db,
         user_id=current_user.id,
@@ -385,21 +385,36 @@ def list_members(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user_full),
 ):
-    """Lista miembros de un team. Requiere ser miembro."""
+    """Lista los miembros vigentes de un team (excluye membresías terminadas o
+    vencidas). Requiere ser miembro vigente."""
     TeamService.get_team_or_404(db, team_id)
     TeamService.require_membership(db, team_id, current_user.id)
 
     members = TeamService.list_members(db, team_id)
 
     user_ids = [m.user_id for m in members]
-    users = {u.id: u for u in db.query(User).filter(User.id.in_(user_ids)).all()}
+    users = (
+        {u.id: u for u in db.query(User).filter(User.id.in_(user_ids)).all()}
+        if user_ids
+        else {}
+    )
 
     data = [_build_member_out(m, users.get(m.user_id)) for m in members]
     return DataResponse(data=data)
 
 
 @router.patch(
-    "/{team_id}/members/{member_id}", response_model=DataResponse[TeamMemberOut]
+    "/{team_id}/members/{member_id}",
+    response_model=DataResponse[TeamMemberOut],
+    responses={
+        409: {
+            "description": (
+                "Membresía vencida (`MEMBERSHIP_EXPIRED_REINVITE`): se termina con "
+                "`ended_reason='membership_expired'` y sus shares se revocan; "
+                "para volver a darle acceso se debe reinvitar."
+            )
+        }
+    },
 )
 def update_member(
     team_id: UUID,
@@ -425,7 +440,9 @@ def update_member(
         )
     TeamService.require_same_account(db, team, target_user)
 
-    member = TeamService.update_member(db, member, payload, TeamRole(actor.role))
+    member = TeamService.update_member(
+        db, member, payload, TeamRole(actor.role), actor_id=current_user.id
+    )
     _publish_team_event(
         kafka_producer,
         "TEAM_MEMBER_UPDATED",
@@ -510,8 +527,8 @@ def list_shareable_units(
     """Unidades que el usuario puede compartir hoy en el team (NEXUS-S3-05e).
 
     Cada una cumple `can_share_unit`, la misma regla del POST de shares. Team
-    ajeno, de otra marca, no miembro o membresía vencida: 404. Lista vacía:
-    200. Solo lectura: sin commit, Kafka ni Valkey."""
+    ajeno, de otra marca, no miembro o membresía terminada/vencida: 404. Lista
+    vacía: 200. Solo lectura: sin commit, Kafka ni Valkey."""
     team, _member = TeamService.require_active_member_in_tenant_or_404(
         db, team_id, current_user
     )
@@ -537,9 +554,10 @@ def create_share(
     current_user: User = Depends(get_current_user_full),
     kafka_producer: TeamRulesKafkaProducer = Depends(get_team_rules_kafka_producer),
 ):
-    """El propio miembro declara qué comparte. Un vehículo exige ser owner de
-    la organización dueña de la unidad."""
+    """El propio miembro vigente declara qué comparte. Un vehículo exige ser
+    owner de la organización dueña de la unidad."""
     team = TeamService.get_team_or_404(db, team_id)
+    TeamService.require_membership(db, team_id, current_user.id)
     TeamService.require_same_account(db, team, current_user)
     member = TeamService.get_member_or_404(db, team_id, member_id)
 
