@@ -700,9 +700,18 @@ def _try_issue_data_token(db, user, issuer, store) -> Optional[DataTokenResponse
     Con la organización por defecto suspendida o borrada tampoco se emite: el
     login sí funciona, para que el cliente pueda mostrar la pantalla de
     suspensión, pero sin acceso a los datos.
+
+    Misma regla que `POST /auth/data-token` ante el outbox de revocaciones
+    (NEXUS-S3-05f): antes de emitir se vacían las revocaciones pendientes del
+    usuario; si le queda alguna sin aplicar en Valkey —o la base no deja
+    comprobarlo—, el login sigue pero sin data token, igual que ante
+    `ScopeStoreUnavailable`. Las pendientes de otros usuarios no cuentan.
     """
+    from sqlalchemy.exc import SQLAlchemyError
+
     from app.services.access_control import subject_for_user
     from app.services.data_token_issuance import issue_for_subject
+    from app.services.revocation_outbox import pendientes_antes_de_emitir
     from app.services.scope_store import (
         RevocationIndexNotConfigured,
         ScopeStoreUnavailable,
@@ -710,6 +719,23 @@ def _try_issue_data_token(db, user, issuer, store) -> Optional[DataTokenResponse
     from app.utils.data_token import DataTokenKeyNotConfigured
 
     if suspension.bloqueo_de(db, user.organization_id) is not None:
+        return None
+
+    try:
+        pendientes = pendientes_antes_de_emitir(
+            user.id, bind=db.get_bind(), store=store
+        )
+    except SQLAlchemyError as exc:
+        logger.warning(
+            "auth.login.data_token_skipped",
+            extra={"error_type": type(exc).__name__},
+        )
+        return None
+    if pendientes:
+        logger.warning(
+            "auth.login.data_token_skipped",
+            extra={"error_type": "RevocationPending", "pending": pendientes},
+        )
         return None
 
     try:
@@ -1873,14 +1899,47 @@ def issue_data_token(
 
     Responde 503 si falta la clave de firma, Valkey o el secreto del índice de
     revocación: no se emiten credenciales que no se puedan revocar.
+
+    **Revocaciones pendientes (NEXUS-S3-05f):** antes de emitir se vacían las
+    filas de `revocation_outbox` de este usuario (y solo las suyas). Si le
+    queda alguna —Valkey sigue sin responder, u otro worker la tiene tomada—,
+    responde 503 sin emitir: un token nuevo no puede nacer mientras su última
+    revocación no ha llegado a Valkey. Las pendientes de otros usuarios no
+    bloquean esta emisión.
     """
+    from sqlalchemy.exc import SQLAlchemyError
+
     from app.services.access_control import subject_for_user
     from app.services.data_token_issuance import issue_for_subject
+    from app.services.revocation_outbox import pendientes_antes_de_emitir
     from app.services.scope_store import (
         RevocationIndexNotConfigured,
         ScopeStoreUnavailable,
     )
     from app.utils.data_token import DataTokenKeyNotConfigured
+
+    try:
+        pendientes = pendientes_antes_de_emitir(
+            current_user.id, bind=db.get_bind(), store=store
+        )
+    except SQLAlchemyError as exc:
+        logger.error(
+            "auth.data_token.revocation_pending",
+            extra={"user_id": str(current_user.id), "error_type": type(exc).__name__},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=t("auth.data_service_unavailable", locale),
+        ) from exc
+    if pendientes:
+        logger.error(
+            "auth.data_token.revocation_pending",
+            extra={"user_id": str(current_user.id), "pending": pendientes},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=t("auth.data_service_unavailable", locale),
+        )
 
     try:
         issued = issue_for_subject(

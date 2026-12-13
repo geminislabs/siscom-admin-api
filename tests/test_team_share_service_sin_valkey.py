@@ -4,6 +4,10 @@ NEXUS-S3-05a T6.
 Ni el servicio ni los endpoints de shares de `teams.py` hablan con Valkey ni
 llaman a `revoke_*`: la revocación la hace el `after_commit` de
 `session_revocation.py` con lo que anotó `before_flush` (inv-3f617d0b).
+
+NEXUS-S3-05f: dentro de la transacción solo se inserta la fila en
+`revocation_outbox`; el `after_commit` la reclama con `vaciar_pendientes`,
+escribe `:revoked` y la borra.
 Revocar un share es ponerle `status=revoked`; nunca `db.delete` sobre
 `TeamShare` ni `TeamMember` (inv-aa3bb2c7).
 """
@@ -13,7 +17,9 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from sqlalchemy import func, select
 
+from app.models.revocation_outbox import RevocationOutbox
 from app.models.team import Team, TeamMember, TeamShare
 from app.schemas.team import ShareStatus, TeamShareUpdate
 from app.services import session_revocation
@@ -43,6 +49,12 @@ MODULOS_PROHIBIDOS = (
 @pytest.fixture(autouse=True)
 def _registrado():
     session_revocation.registrar()
+
+
+def _filas_outbox(db) -> int:
+    return db.execute(
+        select(func.count()).select_from(RevocationOutbox.__table__)
+    ).scalar_one()
 
 
 def _arbol(ruta: Path) -> ast.Module:
@@ -130,7 +142,10 @@ def commit_vigilado(db_session, contexto, espia, monkeypatch):
 
     def commit():
         assert espia.revocadas == [] and espia.reescritas == []
-        llamadas.append(True)
+        # Lo único que la transacción de negocio deja para Valkey es la fila
+        # del outbox (NEXUS-S3-05f); se ve aquí, antes de confirmar.
+        db_session.flush()
+        llamadas.append(_filas_outbox(db_session))
         original()
 
     monkeypatch.setattr(db_session, "commit", commit)
@@ -158,10 +173,14 @@ def test_update_share_revoca_solo_tras_el_commit(
         db_session, team, share, payload, escena["sharer"], actor_member
     )
 
-    assert commit_vigilado == [True]
-    assert espia.revocadas, "el after_commit debió revocar"
+    assert len(commit_vigilado) == 1
+    assert (
+        commit_vigilado[0] == len(espia.revocadas) > 0
+    ), "una fila del outbox por viewer revocado, insertada antes del commit"
     assert {m for _, _, m in espia.revocadas} == {motivo}
     assert espia.reescritas == []
+    # El after_commit escribió en Valkey y borró sus filas.
+    assert _filas_outbox(db_session) == 0
 
 
 def test_alargar_con_update_share_reescribe_tras_el_commit(
@@ -178,9 +197,11 @@ def test_alargar_con_update_share_reescribe_tras_el_commit(
         actor_member,
     )
 
-    assert commit_vigilado == [True]
+    # Alargar reescribe ventanas en el after_commit: no pasa por el outbox.
+    assert commit_vigilado == [0]
     assert espia.revocadas == []
     assert espia.reescritas
+    assert _filas_outbox(db_session) == 0
 
 
 def test_revocar_deja_la_fila_con_status_revoked(db_session, escena, contexto):

@@ -26,8 +26,11 @@ QUÉ ESTRECHA
 
 - Un share de Teams pasa de `active` a `paused` o `revoked`, o su `expires_at`
   se acorta o pasa de NULL a una fecha → los demás miembros del team (se
-  anota en `before_flush`, `_anotar_shares`). Alargarlo o quitarle la fecha
-  reescribe la ventana en sitio sin revocar.
+  anota en `before_flush`, `_anotar_shares`, que además inserta en
+  `revocation_outbox` una fila por viewer dentro de la misma transacción; el
+  `after_commit` reclama esas filas con `vaciar_pendientes` y, si Valkey no
+  responde, quedan para el siguiente vaciado — NEXUS-S3-05f). Alargarlo o
+  quitarle la fecha reescribe la ventana en sitio sin revocar.
 
 "Quien veía la unidad" son sus concesiones en `user_units` más los owners
 activos de su organización (la de antes, si se movió).
@@ -50,9 +53,10 @@ de control, que `tests/test_control_plane_sin_escrituras_masivas.py` vigila.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime
-from typing import Any, Callable, Optional
-from uuid import UUID
+from typing import Any, Callable, Iterable, Optional
+from uuid import UUID, uuid4
 
 from sqlalchemy import event, inspect, text
 from sqlalchemy.orm import Session, attributes
@@ -71,6 +75,19 @@ _SHARES_REVOCAR = "revocacion_shares_revocar"
 # Shares de Teams cuya vigencia se alargó o se quitó: `(team_id, member_id)`;
 # su ventana se reescribe en sitio sin revocar.
 _SHARES_REESCRIBIR = "revocacion_shares_reescribir"
+# Ids de las filas de `revocation_outbox` que `before_flush` insertó en esta
+# transacción (NEXUS-S3-05f): el `after_commit` vacía solo esas.
+_OUTBOX_IDS = "revocacion_outbox_ids"
+# Los mismos ids repartidos por el share que los encoló:
+# `(team_id, member_id, reason)` → [ids]. Una fila pertenece a un solo share
+# (si dos shares del flush comparten viewer y motivo, la fila es del primero).
+_OUTBOX_POR_SHARE = "revocacion_outbox_por_share"
+
+# Reintentos del `after_commit` al vaciar sus filas del outbox (NEXUS-S3-05f):
+# un intento y, si quedan pendientes, uno más tras cada espera (segundos).
+# Cortas a propósito: el `after_commit` corre en el hilo del request.
+REINTENTOS_ESPERAS: tuple[float, ...] = (0.05, 0.1, 0.2)
+_dormir: Callable[[float], None] = time.sleep
 
 _fabrica_de_store: Optional[Callable[[], Any]] = None
 
@@ -266,9 +283,18 @@ def _clasificar_share(obj: Any) -> Optional[str]:
 def _anotar_shares(session: Session, _flush_context: Any, _instances: Any) -> None:
     """`before_flush`: anota los `TeamShare` que estrechan o alargan.
 
-    Solo anota en `session.info`; la escritura en Valkey la hace el
-    `after_commit` (inv-3f617d0b). Se lee la historia antes de que el flush la
-    consuma, y dentro de `no_autoflush` para no disparar otro flush.
+    Se lee la historia antes de que el flush la consuma, y dentro de
+    `no_autoflush` para no disparar otro flush.
+
+    Por cada share que **estrecha** en este flush se inserta, en la misma
+    sesión y por tanto en la misma transacción, una fila de
+    `revocation_outbox` por viewer (`_encolar_en_outbox`): si la transacción
+    se confirma, la revocación queda pendiente aunque Valkey falle justo
+    después; si se revierte, el rollback se lleva las filas. Los ids quedan en
+    `session.info[_OUTBOX_IDS]`.
+
+    Dentro de la transacción **nunca** se escribe en Valkey (inv-3f617d0b): la
+    escritura la hace el `after_commit` o el vaciado del outbox.
     """
     from app.models.team import TeamShare
 
@@ -278,8 +304,12 @@ def _anotar_shares(session: Session, _flush_context: Any, _instances: Any) -> No
     reescribir: set[tuple[UUID, UUID]] = session.info.setdefault(
         _SHARES_REESCRIBIR, set()
     )
+    # Los que estrechan en ESTE flush (no los anotados en flushes anteriores,
+    # que ya encolaron su fila). Se recogen primero: no se añade nada a la
+    # sesión mientras se itera `session.dirty`.
+    nuevos: list[tuple[UUID, UUID, str]] = []
     with session.no_autoflush:
-        for obj in session.dirty:
+        for obj in list(session.dirty):
             if not isinstance(obj, TeamShare):
                 continue
             if not session.is_modified(obj, include_collections=False):
@@ -292,9 +322,50 @@ def _anotar_shares(session: Session, _flush_context: Any, _instances: Any) -> No
                 reescribir.add(par)
             else:
                 revocar.add((*par, accion))
+                nuevos.append((*par, accion))
         # Si el mismo share se revoca y se reescribe, gana revocar.
         revocados = {(team_id, member_id) for team_id, member_id, _ in revocar}
         reescribir -= revocados
+
+        if nuevos:
+            _encolar_en_outbox(session, nuevos)
+
+
+def _encolar_en_outbox(session: Session, shares: list[tuple[UUID, UUID, str]]) -> None:
+    """Inserta en la sesión una fila de `revocation_outbox` por viewer de cada
+    `(team_id, member_id, reason)`. Se llama desde `before_flush`, dentro de
+    `no_autoflush`: los objetos añadidos aquí entran en este mismo flush.
+
+    Los viewers salen de `viewers_del_share` con la conexión de la propia
+    transacción, siempre filtrados por `team_id` y sin filtrar por vigencia
+    (revocar de más es inofensivo): nunca nadie de otra marca (inv-92f86dc3).
+    `scope_ref` va NULL: revocar todos los alcances SESSION del viewer. Aquí
+    no se lee ni se escribe Valkey. Sin viewers no se inserta nada.
+
+    Si un error sale de aquí, el flush falla y la transacción no se confirma:
+    no hay cambio que estreche sin su fila en el outbox.
+    """
+    from app.models.revocation_outbox import RevocationOutbox
+
+    ids: list[UUID] = session.info.setdefault(_OUTBOX_IDS, [])
+    por_share: dict[tuple[UUID, UUID, str], list[UUID]] = session.info.setdefault(
+        _OUTBOX_POR_SHARE, {}
+    )
+    conn = session.connection()
+    vistos: set[tuple[UUID, str]] = set()
+    for team_id, member_id, reason in shares:
+        for viewer in sorted(viewers_del_share(conn, team_id, member_id), key=str):
+            # Un viewer con dos shares del mismo motivo en el mismo flush:
+            # una fila basta, revoca todos sus alcances SESSION.
+            if (viewer, reason) in vistos:
+                continue
+            vistos.add((viewer, reason))
+            fila = RevocationOutbox(
+                id=uuid4(), scope_ref=None, viewer_user_id=viewer, reason=reason
+            )
+            session.add(fila)
+            ids.append(fila.id)
+            por_share.setdefault((team_id, member_id, reason), []).append(fila.id)
 
 
 def _descartar(session: Session, *_args: Any) -> None:
@@ -313,6 +384,8 @@ def _descartar(session: Session, *_args: Any) -> None:
         _CUENTAS_APAGADAS,
         _SHARES_REVOCAR,
         _SHARES_REESCRIBIR,
+        _OUTBOX_IDS,
+        _OUTBOX_POR_SHARE,
     ):
         session.info.pop(clave, None)
 
@@ -504,64 +577,121 @@ def revoke_shares_for(
     *,
     reason: str,
     bind: Any = None,
+    ids: Optional[Iterable[UUID]] = None,
 ) -> set[UUID]:
-    """La **única** función que revoca shares de Teams en Valkey.
+    """Revoca, tras el commit, los data tokens de sesión de quienes recibían
+    lo que comparte `member_id` en `team_id` (todo el team si es None).
 
-    Revoca los data tokens de sesión de quienes recibían lo que comparte
-    `member_id` en `team_id` (todo el team si `member_id` es None): para cada
-    viewer, `store.revoke_all_for_subject(viewer, SESSION, mark_revoked=reason)`,
-    que borra sus hashes y deja `dt:scope:<ref>:revoked` → `reason` con TTL
-    `revoked_marker_ttl()` en la misma pipeline. `reason` es `"paused"`,
-    `"revoked"` o `"shortened"`.
+    Ya **no escribe en Valkey** (NEXUS-S3-05f). Hay dos caminos, y los dos
+    terminan en la única escritura de revocaciones de shares,
+    `revocation_outbox._aplicar_fila`, vía `vaciar_pendientes`:
+
+    1. **after_commit** (este): `before_flush` insertó en `revocation_outbox`,
+       dentro de la transacción del cambio, una fila por viewer; aquí se
+       reclaman esas filas (`ids`) con `vaciar_pendientes(ids=…, bind=…)`, que
+       las toma con `FOR UPDATE SKIP LOCKED` en una conexión corta propia,
+       escribe `:revoked` → `reason` con `revoked_marker_ttl()` y borra la
+       fila. Si quedan pendientes se reintenta tras cada espera de
+       `REINTENTOS_ESPERAS` (50/100/200 ms). Si al final siguen, la fila se
+       queda, se loguea `revocation_marker_failed` (viewer_user_id, reason,
+       attempts) y se emite la métrica del mismo nombre.
+    2. **Vaciado del outbox** al arrancar y al inicio de `POST /auth/data-token`:
+       recoge lo que este camino dejó pendiente.
 
     **Solo se invoca desde el `after_commit`** de este módulo
-    (`_revocar_lo_anotado`), con lo que `before_flush` anotó en
-    `session.info`. Nunca antes del commit (inv-3f617d0b): ni desde servicios,
-    endpoints, `before_flush` ni `after_flush`. 05f añade el outbox sin
-    cambiar esta firma.
+    (`_revocar_shares_anotados`), nunca antes del commit (inv-3f617d0b).
+    `bind` es el de la sesión (Engine, o la Connection del harness de tests);
+    None usa el engine de la aplicación. Nunca se usa la sesión ORM.
 
-    Lee los viewers con su propia conexión sobre `bind` (la sesión ya no tiene
-    transacción tras el commit, como en `_revocar_lo_anotado`). Si `bind` es
-    None usa el engine de la aplicación. `bind` puede ser un engine (se abre una
-    conexión) o una conexión ya abierta.
+    Con `ids=None` se reclaman las filas pendientes de los viewers del share
+    (`viewers_del_share`, siempre por `team_id`: nunca otra marca,
+    inv-92f86dc3) con ese `reason`.
 
-    Los viewers salen de `viewers_del_share` sin filtrar por vigencia y siempre
-    por `team_id`: nunca nadie de otra marca (inv-92f86dc3).
-
-    Best effort: el cambio ya está confirmado en Postgres. Si la lectura o
-    Valkey fallan se loguea y se sigue —el peor caso es que el token viejo viva
-    hasta su caducidad— y nunca se propaga. Devuelve los viewers revocados.
+    Best effort: el cambio ya está confirmado en Postgres y nunca se propaga
+    una excepción. Devuelve los viewers cuya revocación llegó a Valkey.
     """
-    from app.services.scope_store import ScopePurpose
+    from sqlalchemy import select
 
+    from app.models.revocation_outbox import RevocationOutbox
+    from app.services.revocation_outbox import vaciar_pendientes
+
+    tabla = RevocationOutbox.__table__
     extra = {
         "team_id": str(team_id),
         "member_id": str(member_id) if member_id is not None else None,
         "reason": reason,
     }
+
+    def _leer(conn: Any) -> dict[UUID, UUID]:
+        consulta = select(tabla.c.id, tabla.c.viewer_user_id)
+        if ids is not None:
+            consulta = consulta.where(tabla.c.id.in_(list(ids)))
+        else:
+            viewers = viewers_del_share(conn, team_id, member_id)
+            if not viewers:
+                return {}
+            consulta = consulta.where(
+                tabla.c.viewer_user_id.in_(viewers), tabla.c.reason == reason
+            )
+        return {fila.id: fila.viewer_user_id for fila in conn.execute(consulta)}
+
     try:
+        if ids is not None:
+            ids = list(ids)
+            if not ids:
+                return set()
         if bind is None:
             from app.db.session import engine as bind
         if hasattr(bind, "connect"):
             with bind.connect() as conn:
-                viewers = viewers_del_share(conn, team_id, member_id)
+                filas = _leer(conn)
         else:
-            viewers = viewers_del_share(bind, team_id, member_id)
-        store = _obtener_store()
+            filas = _leer(bind)
     except Exception:
         logger.exception("share_revocation_failed", extra={"extra_data": extra})
         return set()
+    if not filas:
+        return set()
 
+    restantes = list(filas)
     revocados: set[UUID] = set()
-    for viewer in viewers:
+    llamadas = 0
+    for espera in (None, *REINTENTOS_ESPERAS):
+        if espera is not None:
+            _dormir(espera)
+        llamadas += 1
         try:
-            store.revoke_all_for_subject(
-                viewer, ScopePurpose.SESSION, mark_revoked=reason
+            # La métrica se emite abajo, una vez, si tras los reintentos
+            # sigue pendiente: no en cada intento.
+            resultado = vaciar_pendientes(ids=restantes, bind=bind, medir_fallos=False)
+        except Exception as exc:
+            # Error de la base: nada se tocó, las filas siguen. Solo el tipo.
+            logger.warning(
+                "share_revocation_retry",
+                extra={"extra_data": {**extra, "error": type(exc).__name__}},
             )
-        except Exception:
-            logger.exception("share_revocation_failed", extra={"extra_data": extra})
             continue
-        revocados.add(viewer)
+        revocados |= {filas[i] for i in resultado.aplicadas}
+        # Lo que otro worker tenía bloqueado no aparece en el resultado: ese
+        # worker lo aplica, aquí no se reintenta.
+        restantes = list(resultado.pendientes)
+        if not restantes:
+            return revocados
+
+    from app.observability.metrics import record_revocation_marker_failed
+
+    for fila_id in restantes:
+        logger.error(
+            "revocation_marker_failed",
+            extra={
+                "extra_data": {
+                    "viewer_user_id": str(filas[fila_id]),
+                    "reason": reason,
+                    "attempts": llamadas,
+                }
+            },
+        )
+        record_revocation_marker_failed(reason)
     return revocados
 
 
@@ -617,8 +747,14 @@ def _revocar_lo_anotado(session: Session) -> None:
     cuentas_apagadas = session.info.pop(_CUENTAS_APAGADAS, None) or set()
     shares_revocar = session.info.pop(_SHARES_REVOCAR, None) or set()
     shares_reescribir = session.info.pop(_SHARES_REESCRIBIR, None) or set()
+    # Las filas ya están confirmadas: sus ids no se arrastran a la transacción
+    # siguiente de esta sesión; se reclaman ahora por share.
+    session.info.pop(_OUTBOX_IDS, None)
+    outbox_por_share = session.info.pop(_OUTBOX_POR_SHARE, None) or {}
     if shares_revocar or shares_reescribir:
-        _revocar_shares_anotados(session, shares_revocar, shares_reescribir)
+        _revocar_shares_anotados(
+            session, shares_revocar, shares_reescribir, outbox_por_share
+        )
     if not (
         usuarios or unidades or organizaciones or orgs_apagadas or cuentas_apagadas
     ):
@@ -674,9 +810,16 @@ def _revocar_shares_anotados(
     session: Session,
     revocar: set[tuple[UUID, UUID, str]],
     reescribir: set[tuple[UUID, UUID]],
+    outbox_por_share: Optional[dict[tuple[UUID, UUID, str], list[UUID]]] = None,
 ) -> None:
     """Shares de Teams anotados en `before_flush`: primero revocar, luego
-    reescribir. Revocar gana: un share que se revoca no se reescribe."""
+    reescribir. Revocar gana: un share que se revoca no se reescribe.
+
+    Revocar reclama solo las filas del outbox que ese share encoló en esta
+    transacción (`outbox_por_share`); un share sin filas (sin viewers, o cuyos
+    viewers ya cubría otra fila del mismo flush) no toca Valkey. Ensanchar
+    (`rewrite_shared_windows`) no pasa por el outbox."""
+    outbox_por_share = outbox_por_share or {}
     try:
         bind = session.get_bind()
     except Exception:
@@ -684,7 +827,13 @@ def _revocar_shares_anotados(
         return
     revocados = set()
     for team_id, member_id, reason in revocar:
-        revoke_shares_for(team_id, member_id, reason=reason, bind=bind)
+        revoke_shares_for(
+            team_id,
+            member_id,
+            reason=reason,
+            bind=bind,
+            ids=outbox_por_share.get((team_id, member_id, reason), []),
+        )
         revocados.add((team_id, member_id))
     rewrite_shared_windows(set(reescribir) - revocados, bind=bind)
 

@@ -2646,3 +2646,21 @@ def test_revoke_shares_for_solo_se_referencia_en_session_revocation():
     assert [ev for ev, fn in eventos_registrados if fn == "_revocar_lo_anotado"] == [
         "after_commit"
     ]
+
+    # NEXUS-S3-05f: la única escritura en Valkey de una revocación de share
+    # (`revoke_all_for_subject` con `mark_revoked`) es `_aplicar_fila`, que
+    # solo llama `vaciar_pendientes`; `revoke_shares_for` ya no toca el store.
+    escrituras = []
+    for archivo in sorted(raiz.rglob("*.py")):
+        arbol_archivo = ast.parse(archivo.read_text(encoding="utf-8"))
+        for fn in ast.walk(arbol_archivo):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for nodo in ast.walk(fn):
+                if (
+                    isinstance(nodo, ast.Call)
+                    and getattr(nodo.func, "attr", None) == "revoke_all_for_subject"
+                    and any(k.arg == "mark_revoked" for k in nodo.keywords)
+                ):
+                    escrituras.append((archivo.relative_to(raiz).as_posix(), fn.name))
+    assert escrituras == [("services/revocation_outbox.py", "_aplicar_fila")]

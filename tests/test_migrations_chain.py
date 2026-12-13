@@ -139,3 +139,33 @@ def test_prefijo_del_fichero_coincide_con_el_orden(migrations):
                 f"{rev} (prefijo {rev_to_prefix[rev]}) desciende de {parent} "
                 f"(prefijo {rev_to_prefix[parent]}): el orden del directorio miente"
             )
+
+
+def test_la_050_cuelga_de_la_048(migrations):
+    """NEXUS-S3-05f: `050_revocation_outbox` va justo después de la 048.
+
+    La 049 no existe en la cadena: no puede colgar de la 050 porque el prefijo
+    debe crecer (test anterior). La migración de 05b1 se numera 051 y cuelga de
+    la 050. Si alguien re-encadena la 050, este test lo dice antes del deploy.
+    """
+    por_rev = {rev: (path, parent, src) for path, rev, parent, src in migrations}
+    assert "050_revocation_outbox" in por_rev, "falta la migración 050"
+    path, parent, src = por_rev["050_revocation_outbox"]
+
+    assert path.name == "050_revocation_outbox.py"
+    assert parent == "048_team_shares_y_vigencias"
+    # Nadie más cuelga de la 048: la 050 es su única hija.
+    hijas_048 = [r for r, (_p, padre, _s) in por_rev.items() if padre == parent]
+    assert hijas_048 == ["050_revocation_outbox"]
+    # Lo que venga después (051 de 05b1) cuelga de la 050.
+    for p, padre, _s in por_rev.values():
+        if padre == "050_revocation_outbox":
+            assert int(p.name.split("_", 1)[0]) >= 51, p.name
+
+    assert "CREATE TABLE IF NOT EXISTS public.revocation_outbox" in src
+    assert "ix_revocation_outbox_viewer_user_id" in src
+    downgrade = re.search(r"def downgrade\(\).*?(?=\ndef |\Z)", src, re.S).group(0)
+    assert "DROP TABLE IF EXISTS public.revocation_outbox" in downgrade
+    assert "DROP INDEX IF EXISTS public.ix_revocation_outbox_viewer_user_id" in (
+        downgrade
+    )

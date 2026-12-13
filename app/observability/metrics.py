@@ -57,3 +57,17 @@ def record_api_error(endpoint: str, error_type: str) -> None:
         ).add(1, {"endpoint": endpoint, "error_type": error_type})
     except Exception:
         pass
+
+
+def record_revocation_marker_failed(reason: str) -> None:
+    """Una fila de `revocation_outbox` que el `after_commit` no pudo aplicar
+    en Valkey tras sus reintentos: queda pendiente para el siguiente vaciado.
+    Solo el motivo como atributo (paused/revoked/shortened): nunca el viewer."""
+    try:
+        _get(
+            "revocation_marker_failed",
+            "counter",
+            "Revocaciones confirmadas que no llegaron a Valkey tras los reintentos",
+        ).add(1, {"reason": reason})
+    except Exception:
+        pass

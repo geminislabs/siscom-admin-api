@@ -295,8 +295,21 @@ class ScopeStore:
 
         pipe.execute()
 
-    def revoke_scope(self, scope_ref: UUID) -> None:
-        """Revoca un alcance concreto. La ausencia de la clave es la denegación."""
+    def revoke_scope(
+        self, scope_ref: UUID, *, mark_revoked: Optional[str] = None
+    ) -> None:
+        """Revoca un alcance concreto. La ausencia de la clave es la denegación.
+
+        Con `mark_revoked`, deja además `dt:scope:<ref>:revoked` → motivo con
+        TTL `revoked_marker_ttl()` en la misma pipeline que borra los hashes,
+        como `revoke_all_for_subject`.
+        """
+        if mark_revoked:
+            pipe = self.client.pipeline()
+            pipe.set(revoked_key(scope_ref), mark_revoked, ex=revoked_marker_ttl())
+            pipe.delete(*scope_keys(scope_ref))
+            pipe.execute()
+            return
         self.client.delete(*scope_keys(scope_ref))
 
     def revoke_all_for_subject(

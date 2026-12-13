@@ -5,6 +5,11 @@ Revocar va por `revoke_shares_for`; alargar o quitar la fecha va por
 `rewrite_shared_windows`. Nada se escribe en Valkey antes del commit
 (inv-3f617d0b), y `revoke_shares_for` no tiene más llamador que el
 `after_commit` de `session_revocation.py`.
+
+NEXUS-S3-05f: `revoke_shares_for` ya no escribe en el store. Reclama las filas
+que `before_flush` dejó en `revocation_outbox` con `vaciar_pendientes`, cuya
+`_aplicar_fila` escribe `:revoked`; si Valkey falla tras los reintentos, la
+fila se queda para el arranque o la próxima emisión del viewer.
 """
 
 import ast
@@ -146,7 +151,9 @@ def test_el_rollback_no_revoca_nada(db_session, share, espia):
     assert espia.revocadas == [] and espia.reescritas == []
 
 
-def test_un_store_roto_no_rompe_el_commit(db_session, share):
+def test_un_store_roto_no_rompe_el_commit(db_session, share, monkeypatch):
+    monkeypatch.setattr(session_revocation, "_dormir", lambda _s: None)
+
     def roto():
         raise RuntimeError("Valkey no configurado")
 
@@ -159,6 +166,58 @@ def test_un_store_roto_no_rompe_el_commit(db_session, share):
 
     db_session.refresh(share)
     assert share.status == "revoked"
+
+
+def _outbox(db):
+    from sqlalchemy import select
+
+    from app.models.revocation_outbox import RevocationOutbox
+
+    t = RevocationOutbox.__table__
+    return db.execute(select(t.c.viewer_user_id, t.c.reason, t.c.attempts)).all()
+
+
+def test_el_commit_vacia_sus_filas_del_outbox(db_session, escena, share, espia):
+    """NEXUS-S3-05f T5: el `after_commit` reclama las filas que `before_flush`
+    insertó, escribe `:revoked` y las borra."""
+    share.status = "paused"
+    db_session.flush()
+    assert len(_outbox(db_session)) == 2
+
+    db_session.commit()
+
+    assert {v for v, _, _ in espia.revocadas} == {
+        escena["viewer"].id,
+        escena["vencido"].id,
+    }
+    assert _outbox(db_session) == []
+
+
+def test_un_fallo_en_el_after_commit_deja_las_filas(
+    db_session, escena, share, monkeypatch
+):
+    """Criterio 5: Valkey caído tras el commit → el cambio queda confirmado,
+    las filas siguen en el outbox con sus intentos y nada se propaga."""
+    monkeypatch.setattr(session_revocation, "_dormir", lambda _s: None)
+
+    class Caido:
+        def revoke_all_for_subject(self, *_a, **_k):
+            raise ConnectionError("valkey caído")
+
+    session_revocation.usar_store(lambda: Caido())
+    try:
+        share.status = "revoked"
+        db_session.commit()  # no lanza
+    finally:
+        session_revocation.usar_store(None)
+
+    db_session.refresh(share)
+    assert share.status == "revoked"
+    filas = _outbox(db_session)
+    assert {v for v, _, _ in filas} == {escena["viewer"].id, escena["vencido"].id}
+    assert {(r, a) for _, r, a in filas} == {
+        ("revoked", 1 + len(session_revocation.REINTENTOS_ESPERAS))
+    }
 
 
 def test_alargar_reescribe_en_sitio_con_el_store_real(

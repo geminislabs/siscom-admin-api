@@ -25,6 +25,7 @@ from app.services.health import (
     get_schema_revision,
 )
 from app.services.messaging import control_plane
+from app.services.revocation_outbox import vaciar_al_arrancar
 from app.startup import print_startup_banner
 
 configure_json_logging(settings)
@@ -45,6 +46,10 @@ async def lifespan(_: FastAPI):
     from app.services.gateways import initialize_gateways
 
     initialize_gateways()
+
+    # Revocaciones que quedaron en el outbox (NEXUS-S3-05f). Best effort:
+    # si la base o Valkey fallan, solo se loguea y el arranque sigue.
+    vaciar_al_arrancar()
 
     yield
 
