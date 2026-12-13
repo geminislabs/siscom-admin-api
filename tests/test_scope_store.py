@@ -22,6 +22,8 @@ from app.services.scope_store import (
     ScopeStoreUnavailable,
     jti_key,
     owner_key,
+    revoked_key,
+    revoked_marker_ttl,
     scope_keys,
 )
 
@@ -51,6 +53,9 @@ class FakePipeline:
     def set(self, key, value, ex=None):
         self.ops.append(("set", key, value, ex))
 
+    def delete(self, *keys):
+        self.ops.append(("delete", keys))
+
     def execute(self):
         for op in self.ops:
             if op[0] == "sadd":
@@ -62,6 +67,8 @@ class FakePipeline:
             elif op[0] == "set":
                 self.store.strings[op[1]] = op[2]
                 self.store.ttls[op[1]] = op[3]
+            elif op[0] == "delete":
+                self.store.delete(*op[1])
         self.store.executed.append(list(self.ops))
         self.ops = []
 
@@ -87,9 +94,21 @@ class FakeValkey:
             self.ttls.pop(key, None)
         return removed
 
+    def set(self, key, value, ex=None):
+        self.strings[key] = value
+        self.ttls[key] = ex
+        return True
+
     def get(self, key):
         value = self.strings.get(key)
         return value.encode() if isinstance(value, str) else value
+
+    def ttl(self, key):
+        if key in self.ttls and self.ttls[key] is not None:
+            return self.ttls[key]
+        if key in self.sets or key in self.hashes or key in self.strings:
+            return -1
+        return -2
 
     def hget(self, key, field):
         """Lo que hará siscom-api: autoriza y traduce en una sola operación."""
@@ -102,6 +121,22 @@ class FakeValkey:
     def srem(self, key, *values):
         self.sets.get(key, set()).difference_update(values)
         return len(values)
+
+    def eval(self, script, numkeys, *args):
+        """Emula `_REWRITE_SHARED_LUA`: sobrescribe solo campos existentes y
+        `access: shared`; un hash ausente no se crea."""
+        assert script == scope_store._REWRITE_SHARED_LUA
+        key, pares = args[0], args[numkeys:]
+        h = self.hashes.get(key)
+        if h is None:
+            return 0
+        n = 0
+        for field, value in zip(pares[::2], pares[1::2], strict=True):
+            cur = h.get(field)
+            if cur and '"access":"shared"' in cur:
+                h[field] = value
+                n += 1
+        return n
 
 
 @pytest.fixture
@@ -545,3 +580,246 @@ def test_a_closed_window_is_distinguishable_from_an_open_one(store, fake):
 
     assert cerrado["windows"][0]["to"] is not None
     assert abierto["windows"][0]["to"] is None
+
+
+# ---------------------------------------------------------------------------
+# Marca de revocación explícita (NEXUS-S3-05)
+# ---------------------------------------------------------------------------
+
+
+def _dos_alcances(store, subject):
+    refs = [uuid4(), uuid4()]
+    for ref in refs:
+        store.write_scope(
+            ref,
+            subject_id=subject,
+            devices={uuid4(): _grant("123456789012345")},
+            units={uuid4(): _grant(uuid4())},
+            token_ttl_seconds=600,
+        )
+    return refs
+
+
+def test_revocar_con_marca_escribe_revoked_y_borra_los_hashes(store, fake):
+    subject = uuid4()
+    refs = _dos_alcances(store, subject)
+
+    revocados = store.revoke_all_for_subject(subject, mark_revoked="paused")
+
+    assert set(revocados) == set(refs)
+    for ref in refs:
+        assert fake.get(revoked_key(ref)) == b"paused"
+        assert fake.ttls[revoked_key(ref)] == revoked_marker_ttl()
+        assert revoked_marker_ttl() >= 600
+        for key in scope_keys(ref):
+            assert key not in fake.hashes
+    assert owner_key(subject) not in fake.sets
+
+
+def test_la_marca_sobrevive_al_alcance_mas_largo(store, fake, monkeypatch):
+    """Con un token más largo que 600 s la marca crece con él."""
+    monkeypatch.setattr(
+        "app.services.scope_store.settings.DATA_TOKEN_MAX_TTL_SECONDS", 900
+    )
+    subject = uuid4()
+    ref, _ = _dos_alcances(store, subject)
+
+    store.revoke_all_for_subject(subject, mark_revoked="revoked")
+
+    assert fake.ttls[revoked_key(ref)] == 900 + 300
+
+
+@pytest.mark.parametrize("motivo", ["paused", "revoked", "shortened"])
+def test_cada_motivo_deja_la_marca_con_el_ttl_exacto(store, fake, motivo):
+    """Criterio 2 de NEXUS-S3-05a: el TTL de la marca es revoked_marker_ttl()."""
+    subject = uuid4()
+    refs = _dos_alcances(store, subject)
+
+    store.revoke_all_for_subject(subject, mark_revoked=motivo)
+
+    for ref in refs:
+        assert fake.get(revoked_key(ref)) == motivo.encode()
+        assert fake.ttls[revoked_key(ref)] == revoked_marker_ttl()
+        assert all(k not in fake.hashes for k in scope_keys(ref))
+
+
+@pytest.mark.parametrize(
+    ("max_ttl", "margen"), [(60, 0), (300, 0), (600, 300), (900, 0), (3600, 300)]
+)
+def test_la_marca_nunca_dura_menos_que_el_token_mas_largo(monkeypatch, max_ttl, margen):
+    """Si la marca caducara antes que un token firmado con ese ref, el token
+    contaría como «caducado» en vez de «revocado»."""
+    monkeypatch.setattr(
+        "app.services.scope_store.settings.DATA_TOKEN_MAX_TTL_SECONDS", max_ttl
+    )
+    monkeypatch.setattr(
+        "app.services.scope_store.settings.VALKEY_SCOPE_TTL_MARGIN_SECONDS", margen
+    )
+
+    ttl = revoked_marker_ttl()
+
+    assert ttl >= max_ttl
+    assert ttl >= max_ttl + margen
+    assert ttl >= scope_store.REVOKED_MARKER_MIN_TTL_SECONDS
+
+
+def test_revocar_sin_marca_no_escribe_revoked(store, fake):
+    subject = uuid4()
+    refs = _dos_alcances(store, subject)
+
+    store.revoke_all_for_subject(subject)
+
+    assert all(fake.get(revoked_key(ref)) is None for ref in refs)
+    assert all(k not in fake.hashes for ref in refs for k in scope_keys(ref))
+
+
+def test_la_marca_y_el_borrado_van_en_una_sola_pipeline(store, fake):
+    subject = uuid4()
+    _dos_alcances(store, subject)
+    fake.executed.clear()
+
+    store.revoke_all_for_subject(subject, mark_revoked="paused")
+
+    assert len(fake.executed) == 1
+    ops = [op[0] for op in fake.executed[0]]
+    assert ops == ["set", "set", "delete"]
+
+
+# ---------------------------------------------------------------------------
+# Reescritura en sitio al extender un share (NEXUS-S3-05)
+# ---------------------------------------------------------------------------
+
+
+def _compartido(internal_id, end):
+    return Grant(
+        internal_id=str(internal_id),
+        windows=(TimeWindow(start=datetime(2026, 1, 1, tzinfo=timezone.utc), end=end),),
+        access="shared",
+    )
+
+
+VIEJO = datetime(2026, 11, 16, 13, 0, tzinfo=timezone.utc)
+NUEVO = datetime(2026, 11, 16, 15, 0, tzinfo=timezone.utc)
+
+
+def test_extender_reescribe_la_ventana_en_sitio_sin_marca(store, fake):
+    viewer, ref = uuid4(), uuid4()
+    dev, unit, propio = uuid4(), uuid4(), uuid4()
+    store.write_scope(
+        ref,
+        subject_id=viewer,
+        devices={dev: _compartido("123456789012345", VIEJO)},
+        units={unit: _compartido("u-1", VIEJO), propio: _grant("u-propia")},
+        token_ttl_seconds=600,
+    )
+    dev_key, unit_key = scope_keys(ref)
+    ttls_antes = dict(fake.ttls)
+    propio_antes = fake.hashes[unit_key][str(propio)]
+
+    n = store.rewrite_shared_windows(
+        viewer,
+        devices={dev: _compartido("123456789012345", NUEVO)},
+        units={unit: _compartido("u-1", NUEVO)},
+    )
+
+    assert n == 2
+    for key, field in ((dev_key, dev), (unit_key, unit)):
+        valor = json.loads(fake.hget(key, str(field)))
+        assert valor["windows"][0]["to"] == NUEVO.isoformat()
+        assert valor["access"] == "shared"
+    # Lo propio, el TTL y la marca no se tocan.
+    assert fake.hashes[unit_key][str(propio)] == propio_antes
+    assert fake.ttls == ttls_antes
+    assert fake.get(revoked_key(ref)) is None
+
+
+def test_reescribir_no_anade_campos_ni_pisa_lo_propio(store, fake):
+    viewer, ref, propio = uuid4(), uuid4(), uuid4()
+    store.write_scope(
+        ref,
+        subject_id=viewer,
+        devices={},
+        units={propio: _grant("u-propia")},
+        token_ttl_seconds=600,
+    )
+    _, unit_key = scope_keys(ref)
+
+    n = store.rewrite_shared_windows(
+        viewer,
+        devices={},
+        units={
+            propio: _compartido("u-propia", NUEVO),
+            uuid4(): _compartido("x", NUEVO),
+        },
+    )
+
+    assert n == 0
+    assert set(fake.hashes[unit_key]) == {str(propio)}
+    assert "access" not in json.loads(fake.hget(unit_key, str(propio)))
+
+
+def test_reescribir_no_resucita_un_alcance_revocado(store, fake):
+    viewer, ref, unit = uuid4(), uuid4(), uuid4()
+    store.write_scope(
+        ref,
+        subject_id=viewer,
+        devices={},
+        units={unit: _compartido("u-1", VIEJO)},
+        token_ttl_seconds=600,
+    )
+    # El índice sigue vivo pero los hashes ya no (revocación concurrente).
+    store.revoke_scope(ref)
+
+    n = store.rewrite_shared_windows(
+        viewer, devices={}, units={unit: _compartido("u-1", NUEVO)}
+    )
+
+    assert n == 0
+    assert all(k not in fake.hashes for k in scope_keys(ref))
+
+
+def test_reescribir_solo_toca_el_indice_de_sesion(store, fake):
+    viewer, ref, unit = uuid4(), uuid4(), uuid4()
+    store.write_scope(
+        ref,
+        subject_id=viewer,
+        devices={},
+        units={unit: _compartido("u-1", VIEJO)},
+        token_ttl_seconds=600,
+        purpose=ScopePurpose.SHARE,
+    )
+
+    assert (
+        store.rewrite_shared_windows(
+            viewer, devices={}, units={unit: _compartido("u-1", NUEVO)}
+        )
+        == 0
+    )
+
+
+def test_reescribir_no_escribe_revoked_ni_renueva_ttl(store, fake):
+    """Criterio 3: alargar reescribe en sitio; ni marca, ni pipeline, ni TTL."""
+    viewer, unit = uuid4(), uuid4()
+    refs = [uuid4(), uuid4()]
+    for ref in refs:
+        store.write_scope(
+            ref,
+            subject_id=viewer,
+            devices={},
+            units={unit: _compartido("u-1", VIEJO)},
+            token_ttl_seconds=600,
+        )
+    ttls_antes = dict(fake.ttls)
+    strings_antes = dict(fake.strings)
+    pipelines_antes = len(fake.executed)
+
+    n = store.rewrite_shared_windows(
+        viewer, devices={}, units={unit: _compartido("u-1", NUEVO)}
+    )
+
+    assert n == len(refs)
+    assert fake.ttls == ttls_antes
+    assert fake.strings == strings_antes
+    assert len(fake.executed) == pipelines_antes
+    assert all(fake.get(revoked_key(ref)) is None for ref in refs)
+    assert owner_key(viewer) in fake.sets

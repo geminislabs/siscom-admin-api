@@ -536,6 +536,28 @@ def accessible_refs(
     return AccessibleRefs(units=units, devices=devices)
 
 
+def shared_refs(
+    db: Session,
+    viewer_id: UUID,
+    account_id: Optional[UUID],
+    now: Optional[datetime] = None,
+) -> AccessibleRefs:
+    """
+    Solo lo que otros comparten hoy con `viewer_id` dentro de la marca
+    `account_id`, como concesiones `access: shared` por referencia opaca.
+
+    Es lo que `ScopeStore.rewrite_shared_windows` reescribe al alargar un share
+    (NEXUS-S3-05a). El script solo toca campos que ya son `shared` en el
+    alcance vivo, así que no hace falta excluir lo que el viewer ve por derecho
+    propio: esos campos son `full` y no se sobrescriben.
+    """
+    compartidas = shared_unit_windows(db, viewer_id, account_id, now)
+    return AccessibleRefs(
+        units=_unit_grants(db, compartidas, ACCESS_SHARED),
+        devices=_device_grants(db, compartidas, ACCESS_SHARED),
+    )
+
+
 def get_accessible_unit_ids(db: Session, user: User) -> List[UUID]:
     """
     Atajo para el caso habitual: la visibilidad del propio usuario autenticado.

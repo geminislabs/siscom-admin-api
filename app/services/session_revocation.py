@@ -24,6 +24,11 @@ QUÉ ESTRECHA
   valor, o la fila se borra o cambia de unidad) → quien veía esa unidad.
 - Una unidad se borra (lógicamente) o cambia de organización → quien la veía.
 
+- Un share de Teams pasa de `active` a `paused` o `revoked`, o su `expires_at`
+  se acorta o pasa de NULL a una fecha → los demás miembros del team (se
+  anota en `before_flush`, `_anotar_shares`). Alargarlo o quitarle la fecha
+  reescribe la ventana en sitio sin revocar.
+
 "Quien veía la unidad" son sus concesiones en `user_units` más los owners
 activos de su organización (la de antes, si se movió).
 
@@ -45,11 +50,14 @@ de control, que `tests/test_control_plane_sin_escrituras_masivas.py` vigila.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any, Callable, Optional
 from uuid import UUID
 
 from sqlalchemy import event, inspect, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, attributes
+
+from app.utils.datetime import as_naive_utc, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +66,11 @@ _UNIDADES = "revocacion_unidades"
 _ORGANIZACIONES = "revocacion_organizaciones"
 _ORGS_APAGADAS = "revocacion_organizaciones_apagadas"
 _CUENTAS_APAGADAS = "revocacion_cuentas_apagadas"
+# Shares de Teams que el flush estrechó: tuplas `(team_id, member_id, reason)`.
+_SHARES_REVOCAR = "revocacion_shares_revocar"
+# Shares de Teams cuya vigencia se alargó o se quitó: `(team_id, member_id)`;
+# su ventana se reescribe en sitio sin revocar.
+_SHARES_REESCRIBIR = "revocacion_shares_reescribir"
 
 _fabrica_de_store: Optional[Callable[[], Any]] = None
 
@@ -193,10 +206,104 @@ def _anotar(session: Session, _flush_context: Any) -> None:
                     organizaciones.add(org)
 
 
+_SHARE_ACTIVO = "active"
+_SHARE_CORTA = ("paused", "revoked")
+
+
+def _historia(obj: Any, atributo: str) -> tuple[bool, Any]:
+    """`(cambió, valor anterior)` con `attributes.get_history`, sin cargar nada.
+
+    Si el atributo estaba expirado al asignarlo, el anterior es `_DESCONOCIDO`.
+    """
+    historia = attributes.get_history(obj, atributo, attributes.PASSIVE_NO_FETCH)
+    if not historia.added and not historia.deleted:
+        return False, _valor(getattr(obj, atributo))
+    if historia.deleted:
+        return True, _valor(historia.deleted[0])
+    return True, _DESCONOCIDO
+
+
+def _clasificar_share(obj: Any) -> Optional[str]:
+    """Qué hacer con un `TeamShare` modificado: el motivo de revocar
+    (`"paused"`, `"revoked"`, `"shortened"`), `"rewrite"` o None.
+
+    - `status` pasa de `active` a `paused`/`revoked` → revocar con ese motivo.
+    - `expires_at` pasa de NULL a una fecha, o se acorta → `"shortened"`.
+    - `expires_at` se alarga, o pasa a NULL, con el share `active` → reescribir.
+    - Reactivar (`paused`→`active`) y tocar un share ya `paused`/`revoked` no
+      hacen nada.
+
+    Si el valor anterior no se conoce se trata como si estrechara: revocar de
+    más es inofensivo, de menos no.
+    """
+    cambio_estado, estado_antes = _historia(obj, "status")
+    estado = _valor(obj.status)
+    if cambio_estado and estado in _SHARE_CORTA:
+        if estado_antes in (_SHARE_ACTIVO, _DESCONOCIDO):
+            return estado
+
+    if estado != _SHARE_ACTIVO:
+        return None
+
+    cambio_vence, vence_antes = _historia(obj, "expires_at")
+    if not cambio_vence:
+        return None
+    # Normalizar a UTC naive: comparar aware contra naive lanza TypeError
+    # dentro del flush y rompería el PATCH.
+    vence = as_naive_utc(obj.expires_at)
+    if vence_antes is _DESCONOCIDO:
+        return "shortened" if vence is not None else "rewrite"
+    vence_antes = as_naive_utc(vence_antes)
+    if vence == vence_antes:
+        return None
+    if vence is None:
+        return "rewrite"
+    if vence_antes is None or vence < vence_antes:
+        return "shortened"
+    return "rewrite"
+
+
+def _anotar_shares(session: Session, _flush_context: Any, _instances: Any) -> None:
+    """`before_flush`: anota los `TeamShare` que estrechan o alargan.
+
+    Solo anota en `session.info`; la escritura en Valkey la hace el
+    `after_commit` (inv-3f617d0b). Se lee la historia antes de que el flush la
+    consuma, y dentro de `no_autoflush` para no disparar otro flush.
+    """
+    from app.models.team import TeamShare
+
+    revocar: set[tuple[UUID, UUID, str]] = session.info.setdefault(
+        _SHARES_REVOCAR, set()
+    )
+    reescribir: set[tuple[UUID, UUID]] = session.info.setdefault(
+        _SHARES_REESCRIBIR, set()
+    )
+    with session.no_autoflush:
+        for obj in session.dirty:
+            if not isinstance(obj, TeamShare):
+                continue
+            if not session.is_modified(obj, include_collections=False):
+                continue
+            accion = _clasificar_share(obj)
+            if accion is None:
+                continue
+            par = (_clave_anterior(obj, "team_id"), _clave_anterior(obj, "member_id"))
+            if accion == "rewrite":
+                reescribir.add(par)
+            else:
+                revocar.add((*par, accion))
+        # Si el mismo share se revoca y se reescribe, gana revocar.
+        revocados = {(team_id, member_id) for team_id, member_id, _ in revocar}
+        reescribir -= revocados
+
+
 def _descartar(session: Session, *_args: Any) -> None:
     # Mismo criterio que el plano de control: si sólo se revirtió un SAVEPOINT,
-    # lo anotado antes puede confirmarse todavía. Revocar de más es inofensivo.
-    if session.in_transaction():
+    # la transacción de fuera sigue activa y lo anotado antes puede confirmarse
+    # todavía. En `after_soft_rollback`, `in_transaction()` ya es False al
+    # cerrarse la transacción raíz, y `is_active` distingue un SAVEPOINT vivo
+    # de una transacción raíz invalidada por un error en el flush.
+    if session.in_transaction() and getattr(session, "is_active", True):
         return
     for clave in (
         _USUARIOS,
@@ -204,6 +311,8 @@ def _descartar(session: Session, *_args: Any) -> None:
         _ORGANIZACIONES,
         _ORGS_APAGADAS,
         _CUENTAS_APAGADAS,
+        _SHARES_REVOCAR,
+        _SHARES_REESCRIBIR,
     ):
         session.info.pop(clave, None)
 
@@ -279,9 +388,225 @@ def lo_que_apaga(
     return usuarios, unidades
 
 
+def viewers_del_share(
+    conn: Any,
+    team_id: UUID,
+    member_id: Optional[UUID] = None,
+    *,
+    solo_vigentes: bool = False,
+    now: Optional[datetime] = None,
+) -> set[UUID]:
+    """Los demás miembros del team: quienes recibían lo que comparte `member_id`.
+
+    Toda consulta va por `team_id`, y un team es de una sola cuenta: nunca sale
+    nadie de otra marca (inv-92f86dc3). Si `member_id` no es de ese team, no se
+    excluye a nadie —revocar de más es inofensivo— y nunca se mira otro team.
+    Con `member_id=None` son todos los miembros del team.
+
+    - Para **revocar** (`solo_vigentes=False`) no se filtra por vigencia de la
+      membresía: un miembro vencido puede conservar un token emitido antes de
+      vencer, y revocar de más evita huecos en el límite.
+    - Para **reescribir** (`solo_vigentes=True`) solo cuentan las membresías
+      vigentes (`expires_at` nulo o futuro): a nadie más le corresponde una
+      ventana nueva.
+    """
+    from sqlalchemy import select
+
+    from app.models.team import TeamMember
+    from app.utils.datetime import is_within
+
+    miembros = TeamMember.__table__
+    sharer = None
+    if member_id is not None:
+        sharer = conn.execute(
+            select(miembros.c.user_id).where(
+                miembros.c.id == member_id, miembros.c.team_id == team_id
+            )
+        ).scalar()
+    momento = now or utcnow()
+    return {
+        user_id
+        for user_id, vence in conn.execute(
+            select(miembros.c.user_id, miembros.c.expires_at).where(
+                miembros.c.team_id == team_id
+            )
+        )
+        if user_id is not None
+        and user_id != sharer
+        and (not solo_vigentes or is_within(vence, momento))
+    }
+
+
+def ventanas_compartidas_de(
+    conn: Any,
+    shares: set[tuple[UUID, Optional[UUID]]],
+    now: Optional[datetime] = None,
+) -> dict[UUID, Any]:
+    """viewer → lo que hoy le comparten (`AccessibleRefs` con `access: shared`),
+    para los viewers vigentes de esos `(team_id, member_id)`.
+
+    La vigencia sale de `access_control.shared_refs` —que usa
+    `team_share_service.effective_expires_at`, el mínimo de los tres relojes—
+    sin repetirla aquí. Cada viewer se calcula en la marca del team que lo
+    trae (`teams.account_id`): nada de otra cuenta entra en sus ventanas.
+    """
+    from sqlalchemy import select
+
+    from app.models.team import Team
+    from app.services.access_control import AccessibleRefs, shared_refs
+
+    teams = Team.__table__
+    # (viewer, account_id) para no mezclar marcas.
+    pares: set[tuple[UUID, UUID]] = set()
+    for team_id, member_id in shares:
+        account_id = conn.execute(
+            select(teams.c.account_id).where(teams.c.id == team_id)
+        ).scalar()
+        if account_id is None:
+            continue
+        for viewer in viewers_del_share(
+            conn, team_id, member_id, solo_vigentes=True, now=now
+        ):
+            pares.add((viewer, account_id))
+    if not pares:
+        return {}
+
+    # Sesión de solo lectura sobre la conexión aparte: no hace flush, así que
+    # no vuelve a disparar estos mismos eventos.
+    db = Session(bind=conn)
+    try:
+        resultado: dict[UUID, AccessibleRefs] = {}
+        for viewer, account_id in pares:
+            refs = shared_refs(db, viewer, account_id, now)
+            previo = resultado.get(viewer)
+            if previo is None:
+                resultado[viewer] = refs
+            else:
+                # Mismo viewer por teams de dos marcas: las referencias son
+                # opacas y únicas, así que unir no cruza nada.
+                resultado[viewer] = AccessibleRefs(
+                    units={**previo.units, **refs.units},
+                    devices={**previo.devices, **refs.devices},
+                )
+        return resultado
+    finally:
+        db.close()
+
+
 # ---------------------------------------------------------------------------
 # 3. Revocar tras el commit
 # ---------------------------------------------------------------------------
+
+
+def revoke_shares_for(
+    team_id: UUID,
+    member_id: Optional[UUID] = None,
+    *,
+    reason: str,
+    bind: Any = None,
+) -> set[UUID]:
+    """La **única** función que revoca shares de Teams en Valkey.
+
+    Revoca los data tokens de sesión de quienes recibían lo que comparte
+    `member_id` en `team_id` (todo el team si `member_id` es None): para cada
+    viewer, `store.revoke_all_for_subject(viewer, SESSION, mark_revoked=reason)`,
+    que borra sus hashes y deja `dt:scope:<ref>:revoked` → `reason` con TTL
+    `revoked_marker_ttl()` en la misma pipeline. `reason` es `"paused"`,
+    `"revoked"` o `"shortened"`.
+
+    **Solo se invoca desde el `after_commit`** de este módulo
+    (`_revocar_lo_anotado`), con lo que `before_flush` anotó en
+    `session.info`. Nunca antes del commit (inv-3f617d0b): ni desde servicios,
+    endpoints, `before_flush` ni `after_flush`. 05f añade el outbox sin
+    cambiar esta firma.
+
+    Lee los viewers con su propia conexión sobre `bind` (la sesión ya no tiene
+    transacción tras el commit, como en `_revocar_lo_anotado`). Si `bind` es
+    None usa el engine de la aplicación. `bind` puede ser un engine (se abre una
+    conexión) o una conexión ya abierta.
+
+    Los viewers salen de `viewers_del_share` sin filtrar por vigencia y siempre
+    por `team_id`: nunca nadie de otra marca (inv-92f86dc3).
+
+    Best effort: el cambio ya está confirmado en Postgres. Si la lectura o
+    Valkey fallan se loguea y se sigue —el peor caso es que el token viejo viva
+    hasta su caducidad— y nunca se propaga. Devuelve los viewers revocados.
+    """
+    from app.services.scope_store import ScopePurpose
+
+    extra = {
+        "team_id": str(team_id),
+        "member_id": str(member_id) if member_id is not None else None,
+        "reason": reason,
+    }
+    try:
+        if bind is None:
+            from app.db.session import engine as bind
+        if hasattr(bind, "connect"):
+            with bind.connect() as conn:
+                viewers = viewers_del_share(conn, team_id, member_id)
+        else:
+            viewers = viewers_del_share(bind, team_id, member_id)
+        store = _obtener_store()
+    except Exception:
+        logger.exception("share_revocation_failed", extra={"extra_data": extra})
+        return set()
+
+    revocados: set[UUID] = set()
+    for viewer in viewers:
+        try:
+            store.revoke_all_for_subject(
+                viewer, ScopePurpose.SESSION, mark_revoked=reason
+            )
+        except Exception:
+            logger.exception("share_revocation_failed", extra={"extra_data": extra})
+            continue
+        revocados.add(viewer)
+    return revocados
+
+
+def rewrite_shared_windows(
+    shares: set[tuple[UUID, Optional[UUID]]],
+    *,
+    bind: Any = None,
+) -> int:
+    """Reescribe en sitio las ventanas de lo compartido en los alcances vivos
+    de los viewers vigentes de esos `(team_id, member_id)`: alargar un share o
+    quitarle la fecha ensancha, y ensanchar no revoca.
+
+    Como `revoke_shares_for`, **solo se invoca desde el `after_commit`** con
+    lo que `before_flush` anotó. Las ventanas salen de
+    `ventanas_compartidas_de` (vigencia de `team_share_service`, el mínimo de
+    los tres relojes), leídas con conexión aparte sobre `bind` ya confirmado.
+    `ScopeStore.rewrite_shared_windows` no crea campos, no toca el TTL ni
+    escribe `:revoked`. Best effort: loguea y no propaga. Devuelve cuántos
+    campos se sobrescribieron.
+    """
+    if not shares:
+        return 0
+    extra = {"shares": sorted(f"{t}:{m}" for t, m in shares)}
+    try:
+        if bind is None:
+            from app.db.session import engine as bind
+        if hasattr(bind, "connect"):
+            with bind.connect() as conn:
+                ventanas = ventanas_compartidas_de(conn, shares)
+        else:
+            ventanas = ventanas_compartidas_de(bind, shares)
+        store = _obtener_store() if ventanas else None
+    except Exception:
+        logger.exception("share_rewrite_failed", extra={"extra_data": extra})
+        return 0
+
+    total = 0
+    for viewer, refs in ventanas.items():
+        try:
+            total += store.rewrite_shared_windows(
+                viewer, devices=refs.devices, units=refs.units
+            )
+        except Exception:
+            logger.exception("share_rewrite_failed", extra={"extra_data": extra})
+    return total
 
 
 def _revocar_lo_anotado(session: Session) -> None:
@@ -290,6 +615,10 @@ def _revocar_lo_anotado(session: Session) -> None:
     organizaciones = session.info.pop(_ORGANIZACIONES, None) or set()
     orgs_apagadas = session.info.pop(_ORGS_APAGADAS, None) or set()
     cuentas_apagadas = session.info.pop(_CUENTAS_APAGADAS, None) or set()
+    shares_revocar = session.info.pop(_SHARES_REVOCAR, None) or set()
+    shares_reescribir = session.info.pop(_SHARES_REESCRIBIR, None) or set()
+    if shares_revocar or shares_reescribir:
+        _revocar_shares_anotados(session, shares_revocar, shares_reescribir)
     if not (
         usuarios or unidades or organizaciones or orgs_apagadas or cuentas_apagadas
     ):
@@ -341,17 +670,37 @@ def _revocar_lo_anotado(session: Session) -> None:
         revoke_shares_for_unit_best_effort(store, unit_id)
 
 
+def _revocar_shares_anotados(
+    session: Session,
+    revocar: set[tuple[UUID, UUID, str]],
+    reescribir: set[tuple[UUID, UUID]],
+) -> None:
+    """Shares de Teams anotados en `before_flush`: primero revocar, luego
+    reescribir. Revocar gana: un share que se revoca no se reescribe."""
+    try:
+        bind = session.get_bind()
+    except Exception:
+        logger.exception("share_revocation_failed")
+        return
+    revocados = set()
+    for team_id, member_id, reason in revocar:
+        revoke_shares_for(team_id, member_id, reason=reason, bind=bind)
+        revocados.add((team_id, member_id))
+    rewrite_shared_windows(set(reescribir) - revocados, bind=bind)
+
+
 # ---------------------------------------------------------------------------
 # Registro
 # ---------------------------------------------------------------------------
 
 
 def registrar() -> None:
-    """Engancha los tres momentos a toda sesión del ORM. Idempotente."""
+    """Engancha los momentos a toda sesión del ORM. Idempotente."""
     for nombre, funcion in (
+        ("before_flush", _anotar_shares),
         ("after_flush", _anotar),
         ("after_commit", _revocar_lo_anotado),
-        ("after_rollback", _descartar),
+        ("after_soft_rollback", _descartar),
     ):
         if not event.contains(Session, nombre, funcion):
             event.listen(Session, nombre, funcion)
