@@ -21,12 +21,21 @@ from typing import Optional
 from uuid import UUID
 
 from fastapi import HTTPException, status
+from sqlalchemy import and_, exists
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.models.organization import Organization
+from app.models.organization_user import (
+    MembershipStatus,
+    OrganizationRole,
+    OrganizationUser,
+)
 from app.models.team import Team, TeamMember, TeamShare
 from app.models.unit import Unit
+from app.models.unit_profile import UnitProfile
 from app.models.user import User
+from app.models.vehicle_profile import VehicleProfile
 from app.schemas.team import (
     ShareSourceType,
     ShareStatus,
@@ -84,6 +93,29 @@ def is_effective(
     return is_within(effective_expires_at(team, member, share), now)
 
 
+def can_share_unit(db: Session, team: Team, user: User, unit: Optional[Unit]) -> bool:
+    """Única fuente de verdad de «quién puede compartir» un vehículo con un team
+    (NEXUS-S3-05e). La usan el POST de shares y `GET /teams/{id}/shareable-units`,
+    para que la app ofrezca exactamente lo que el servidor acepta.
+
+    Devuelve True solo si se cumplen las tres condiciones:
+
+    1. la unidad existe y no está borrada (`deleted_at is None`);
+    2. su organización pertenece a la misma cuenta (marca) que el team
+       (`TeamService.resolve_account_id`), de modo que nada cruza de marca;
+    3. `user` es owner con membresía activa en esa organización
+       (`User.is_owner_of`).
+
+    No mira `is_master` ni `user_units`: tener una unidad concedida no da
+    derecho a reexponerla. Solo lee; no escribe ni lanza HTTPException. Para
+    traducir un False a 404 o 403 está `TeamShareService._require_vehicle_rights`."""
+    if unit is None or unit.deleted_at is not None:
+        return False
+    if TeamService.resolve_account_id(db, unit.organization_id) != team.account_id:
+        return False
+    return user.is_owner_of(unit.organization_id)
+
+
 class TeamShareService:
     @staticmethod
     def _live_shares(db: Session, team_id: UUID, member_id: UUID):
@@ -95,26 +127,83 @@ class TeamShareService:
 
     @staticmethod
     def _require_vehicle_rights(db: Session, team: Team, unit_id: UUID, user: User):
-        """La unidad existe, es de la marca del team y `user` es owner de su
-        organización. Misma respuesta 404 para «no existe» y «es de otra
-        marca»: el código no debe servir para enumerar unidades ajenas."""
-        unit = (
-            db.query(Unit).filter(Unit.id == unit_id, Unit.deleted_at.is_(None)).first()
-        )
+        """Aplica `can_share_unit` al POST (crear) y al PATCH (reactivar) y
+        devuelve la unidad si se puede compartir.
+
+        La decisión es solo de `can_share_unit`; aquí únicamente se elige el
+        código del rechazo. Misma respuesta 404 para «no existe», «está
+        borrada» y «es de otra marca»: el código no debe servir para enumerar
+        unidades ajenas. Cualquier otro rechazo es 403
+        `VEHICLE_SHARE_REQUIRES_ORG_OWNER`."""
+        unit = db.get(Unit, unit_id)
+        if can_share_unit(db, team, user, unit):
+            return unit
         if (
             unit is None
+            or unit.deleted_at is not None
             or TeamService.resolve_account_id(db, unit.organization_id)
             != team.account_id
         ):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Unidad no encontrada"
             )
-        if not user.is_owner_of(unit.organization_id):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=VEHICLE_SHARE_REQUIRES_ORG_OWNER,
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=VEHICLE_SHARE_REQUIRES_ORG_OWNER,
+        )
+
+    @staticmethod
+    def list_shareable_units(
+        db: Session, team: Team, user: User
+    ) -> list[tuple[Unit, Optional[str]]]:
+        """Unidades que `user` puede compartir hoy en `team`, con su placa
+        (NEXUS-S3-05e, `GET /teams/{id}/shareable-units`).
+
+        Una sola consulta: unidades vivas de organizaciones de la cuenta del
+        team donde `user` es `owner` con membresía `ACTIVE` (mismo criterio que
+        `User.is_owner_of`), placa por outerjoin a `unit_profile` →
+        `vehicle_profile`, y sin las que ya tienen en este team un share de
+        vehículo no revocado de cualquier miembro. Orden `name, id`.
+
+        Cada fila pasa además por `can_share_unit`, para que el listado y el
+        POST no puedan divergir aunque la consulta y la regla cambien por
+        separado. Las organizaciones vienen en la misma consulta, así que ese
+        filtro no consulta la base por fila (no hay N+1)."""
+        share_vivo = exists().where(
+            and_(
+                TeamShare.team_id == team.id,
+                TeamShare.unit_id == Unit.id,
+                TeamShare.source_type == ShareSourceType.VEHICLE.value,
+                TeamShare.status != ShareStatus.REVOKED.value,
             )
-        return unit
+        )
+        rows = (
+            db.query(Unit, VehicleProfile.plate, Organization)
+            .join(Organization, Organization.id == Unit.organization_id)
+            .join(
+                OrganizationUser,
+                and_(
+                    OrganizationUser.organization_id == Unit.organization_id,
+                    OrganizationUser.user_id == user.id,
+                    OrganizationUser.role == OrganizationRole.OWNER.value,
+                    OrganizationUser.status == MembershipStatus.ACTIVE.value,
+                ),
+            )
+            .outerjoin(UnitProfile, UnitProfile.unit_id == Unit.id)
+            .outerjoin(VehicleProfile, VehicleProfile.unit_id == UnitProfile.unit_id)
+            .filter(
+                Unit.deleted_at.is_(None),
+                Organization.account_id == team.account_id,
+                ~share_vivo,
+            )
+            .order_by(Unit.name, Unit.id)
+            .all()
+        )
+        return [
+            (unit, plate)
+            for unit, plate, _org in rows
+            if can_share_unit(db, team, user, unit)
+        ]
 
     @staticmethod
     def list_shares(

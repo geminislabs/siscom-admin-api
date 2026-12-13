@@ -330,6 +330,74 @@ Lo propio gana siempre: una unidad que el usuario ya ve por derecho propio conse
 `access: full` y su ventana. `access` ausente equivale a `full`, así que lo no
 compartido queda byte a byte igual que antes.
 
+### Regla can_share_unit
+
+Quién puede compartir una unidad en un team (NEXUS-S3-05e). Es **una sola función
+pura**, `can_share_unit(db, team, user, unit)`, que usan tanto
+`POST /members/{member_id}/shares` como `GET /shareable-units`. Comprueba, en este
+orden:
+
+1. La unidad existe y no tiene `deleted_at`.
+2. Su cuenta (`resolve_account_id(unit.organization_id)`) es la del team.
+3. `user.is_owner_of(unit.organization_id)`: el usuario es `owner` con membresía
+   `ACTIVE` en la organización dueña de la unidad. Tener la unidad asignada no basta;
+   `is_master` no cuenta.
+
+Si falla 1 o 2, el POST responde `404` y la unidad nunca aparece en el listado; si
+falla 3, el POST responde `403 VEHICLE_SHARE_REQUIRES_ORG_OWNER`. Una unidad está en
+`GET /shareable-units` si y solo si pasa las tres comprobaciones y no tiene ya un
+share vivo en el team.
+
+### GET /api/v1/teams/{team_id}/shareable-units
+
+Unidades que el usuario autenticado puede compartir **hoy** en este team. El selector
+de vehículos de las apps ofrece **solo** esta lista: reemplaza al cálculo local con
+`isMaster`, para que la app no ofrezca algo que el POST rechace con `403` ni esconda
+algo que el POST aceptaría. Cada elemento cumple la
+[regla `can_share_unit`](#regla-can_share_unit).
+
+Permiso: miembro vigente del team (membresía sin `ended_at` y `expires_at` no
+alcanzado), desde la cuenta del team.
+
+Respuesta `200` (`DataResponse`, sin `meta` ni paginación):
+
+```json
+{
+  "data": [
+    { "unit_id": "uuid", "name": "Camión 01", "plate": "ABC-123-D" },
+    { "unit_id": "uuid", "name": "Camión 02", "plate": null }
+  ]
+}
+```
+
+| Campo | Tipo | Notas |
+| ----- | ---- | ----- |
+| `unit_id` | uuid | id de la unidad; es el `unit_id` que se manda al POST |
+| `name` | string | nombre de la unidad |
+| `plate` | string \| null | placa del `vehicle_profile`; `null` si la unidad no tiene `vehicle_profile` o no tiene placa |
+
+Reglas del listado:
+
+- **Orden estable** por `name` y, a igual nombre, por `unit_id`.
+- **No expone** `organization_id` ni ningún otro id de organización o de cuenta: la
+  respuesta solo trae los tres campos de la tabla.
+- **Excluye** las unidades con `deleted_at` y las que ya tienen un share vivo
+  (`active` o `paused`, es decir, no `revoked`) de `source_type: vehicle` en este
+  team. Una unidad cuyo share se revocó vuelve a aparecer.
+- Solo incluye unidades de organizaciones de la cuenta (marca) del team donde el
+  usuario es `owner`; nunca unidades de otra marca.
+- **Lista vacía = `200`** con `{"data": []}`, nunca `404`.
+
+Errores:
+
+| Código | Cuándo |
+| ------ | ------ |
+| `404` | El team no existe, es de otra marca (cuenta), el usuario no es miembro, o su membresía terminó o venció |
+
+Los cuatro casos del `404` dan **la misma respuesta**, para que el endpoint no sirva
+para enumerar teams ajenos. A diferencia del resto de operaciones de miembro
+(`403 MEMBERSHIP_EXPIRED`), aquí una membresía vencida también es `404`.
+
 ### GET /api/v1/teams/{team_id}/shares
 
 Permiso: cualquier miembro, desde la cuenta del team. Filtros: `member_id`, `status`.
@@ -360,11 +428,18 @@ Solo el propio miembro (`403 SHARE_REQUIRES_SELF`), con membresía vigente
 { "source_type": "vehicle", "unit_id": "uuid", "expires_at": "2027-01-01T00:00:00Z" }
 ```
 
-- `vehicle`: quien comparte debe ser `owner` (maestro) de la organización dueña de la
-  unidad (`403 VEHICLE_SHARE_REQUIRES_ORG_OWNER`); tener la unidad asignada no basta.
-  Una unidad inexistente o de otra cuenta responde igual: `404`.
+- `vehicle`: se aplica la [regla `can_share_unit`](#regla-can_share_unit). Quien
+  comparte debe ser `owner` de la organización dueña de la unidad; tener la unidad
+  asignada no basta. Toda unidad que lista `GET /shareable-units` da `201` aquí.
 - Un mismo vehículo (o un `none`) no revocado solo una vez por miembro (`409
   SHARE_ALREADY_EXISTS`).
+
+Errores de la unidad (`source_type: vehicle`):
+
+| Código | `detail` | Cuándo |
+| ------ | -------- | ------ |
+| `404` | `Unidad no encontrada` | La unidad no existe, está borrada (`deleted_at`) o es de otra marca (cuenta). Misma respuesta en los tres casos |
+| `403` | `VEHICLE_SHARE_REQUIRES_ORG_OWNER` | La unidad es de la marca del team, pero el usuario no es `owner` (membresía `ACTIVE`) de su organización |
 
 ### PATCH /api/v1/teams/{team_id}/shares/{share_id}
 

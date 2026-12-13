@@ -276,6 +276,40 @@ class TeamService:
         return member
 
     @staticmethod
+    def require_active_member_in_tenant_or_404(
+        db: Session, team_id: UUID, user: User
+    ) -> tuple[Team, TeamMember]:
+        """Guardia de lectura para endpoints que no deben revelar si un team
+        existe (NEXUS-S3-05e, `GET /teams/{id}/shareable-units`).
+
+        Responde siempre el mismo 404 «Team no encontrado» si:
+        - el team no existe;
+        - la cuenta (marca) de la organización activa del usuario no es la del
+          team (`resolve_account_id`), de modo que nada cruza de marca;
+        - el usuario no tiene membresía en el team;
+        - la membresía está vencida (`is_within(member.expires_at)` es falso).
+
+        Un solo código para los cuatro casos: la respuesta no sirve para
+        enumerar teams ajenos. No sustituye a `require_membership`, que sigue
+        devolviendo 403 en el resto de endpoints."""
+        not_found = HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Team no encontrado",
+        )
+        team = TeamService.get_team(db, team_id)
+        if team is None:
+            raise not_found
+        if TeamService.resolve_account_id(db, user.organization_id) != team.account_id:
+            raise not_found
+        # TODO(nexus-s3-05b1): la migración 049 añade `ended_at` a team_members;
+        # cuando llegue, esta lectura pasa a usar active_member_filter() para
+        # que una membresía terminada también cuente como no miembro (404).
+        member = TeamService.get_user_membership(db, team_id, user.id)
+        if member is None or not is_within(member.expires_at):
+            raise not_found
+        return team, member
+
+    @staticmethod
     def list_user_teams(
         db: Session,
         user_id: UUID,
@@ -429,7 +463,9 @@ class TeamService:
         su id como si fuera ya el account_id en vez de fallar."""
         from app.models.organization import Organization
 
-        org = db.query(Organization).filter(Organization.id == organization_id).first()
+        # `db.get` usa el identity map: si la organización ya se cargó en la
+        # sesión (p. ej. `list_shareable_units`), no hay otra consulta.
+        org = db.get(Organization, organization_id)
         return org.account_id if org else organization_id
 
     @staticmethod

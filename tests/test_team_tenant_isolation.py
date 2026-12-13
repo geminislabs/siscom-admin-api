@@ -15,7 +15,13 @@ from app.api.deps import get_current_user_full, get_team_rules_kafka_producer
 from app.main import app
 from app.models.account import Account
 from app.models.organization import Organization
+from app.models.organization_user import (
+    MembershipStatus,
+    OrganizationRole,
+    OrganizationUser,
+)
 from app.models.team import Team, TeamInvite, TeamMember, TeamShare
+from app.models.unit import Unit
 from app.models.user import User
 from app.services.team_service import TENANT_MISMATCH, TeamService
 from app.utils.datetime import utcnow
@@ -374,3 +380,120 @@ def test_require_same_account_rechaza_otra_cuenta(
         TeamService.require_same_account(db_session, team, outsider)
     assert exc.value.status_code == status.HTTP_403_FORBIDDEN
     assert exc.value.detail == TENANT_MISMATCH
+
+
+# --- Unitarios: guardia 404 de miembro vigente en el tenant (NEXUS-S3-05e) ---
+
+
+def _team_in(db_session, account_id) -> Team:
+    team = Team(
+        id=uuid4(),
+        account_id=account_id,
+        name="t",
+        type="FAMILY",
+        status="ACTIVE",
+    )
+    db_session.add(team)
+    db_session.commit()
+    return team
+
+
+def _assert_team_404(db_session, team_id, user):
+    with pytest.raises(HTTPException) as exc:
+        TeamService.require_active_member_in_tenant_or_404(db_session, team_id, user)
+    assert exc.value.status_code == status.HTTP_404_NOT_FOUND
+    assert exc.value.detail == "Team no encontrado"
+
+
+def test_guardia_404_devuelve_team_y_miembro_vigente(
+    db_session, test_organization_data, insider
+):
+    team = _team_in(db_session, test_organization_data.account_id)
+    member = _insert_legacy_member(db_session, team.id, insider)
+    got_team, got_member = TeamService.require_active_member_in_tenant_or_404(
+        db_session, team.id, insider
+    )
+    assert got_team.id == team.id
+    assert got_member.id == member.id
+
+
+def test_guardia_404_team_inexistente(db_session, insider):
+    _assert_team_404(db_session, uuid4(), insider)
+
+
+def test_guardia_404_team_de_otra_marca_aunque_sea_miembro(
+    db_session, test_organization_data, outsider
+):
+    team = _team_in(db_session, test_organization_data.account_id)
+    _insert_legacy_member(db_session, team.id, outsider, role="OWNER")
+    _assert_team_404(db_session, team.id, outsider)
+
+
+def test_guardia_404_no_miembro_de_la_misma_marca(
+    db_session, test_organization_data, insider
+):
+    team = _team_in(db_session, test_organization_data.account_id)
+    _assert_team_404(db_session, team.id, insider)
+
+
+def test_guardia_404_membresia_vencida(db_session, test_organization_data, insider):
+    team = _team_in(db_session, test_organization_data.account_id)
+    member = _insert_legacy_member(db_session, team.id, insider)
+    member.expires_at = utcnow() - timedelta(minutes=1)
+    db_session.commit()
+    _assert_team_404(db_session, team.id, insider)
+
+
+# --- shareable-units entre marcas (NEXUS-S3-05e, T10) ---
+
+
+def _make_owner_of_own_org(db_session, user) -> None:
+    """Convierte al usuario en OWNER ACTIVE de su organización (marca X)."""
+    db_session.add(
+        OrganizationUser(
+            organization_id=user.default_organization_id,
+            user_id=user.id,
+            role=OrganizationRole.OWNER.value,
+            status=MembershipStatus.ACTIVE.value,
+        )
+    )
+    db_session.commit()
+    db_session.refresh(user)
+    assert user.is_owner_of(user.default_organization_id)
+
+
+def _add_unit(db_session, org_id, name) -> Unit:
+    unit = Unit(id=uuid4(), organization_id=org_id, name=name)
+    db_session.add(unit)
+    db_session.commit()
+    return unit
+
+
+@pytest.mark.parametrize(
+    "legacy_member", [False, True], ids=["sin-membresia", "miembro-legado"]
+)
+def test_owner_de_otra_marca_no_ve_shareable_units_del_team(
+    authenticated_client,
+    db_session,
+    test_organization_data,
+    outsider,
+    mock_kafka_producer,
+    legacy_member,
+):
+    # Marca Y: el team y sus unidades, del usuario autenticado.
+    team_id = _create_team(authenticated_client)
+    unit_y = _add_unit(db_session, test_organization_data.id, "Unidad de Y")
+    # Marca X: el outsider es OWNER de su organización y tiene su unidad.
+    _make_owner_of_own_org(db_session, outsider)
+    unit_x = _add_unit(db_session, outsider.default_organization_id, "Unidad de X")
+    if legacy_member:
+        _insert_legacy_member(db_session, team_id, outsider, role="OWNER")
+
+    _act_as(outsider)
+    res = authenticated_client.get(f"/api/v1/teams/{team_id}/shareable-units")
+
+    assert res.status_code == status.HTTP_404_NOT_FOUND, res.text
+    assert res.json()["detail"] == "Team no encontrado"
+    assert str(unit_x.id) not in res.text
+    assert str(unit_y.id) not in res.text
+    assert "Unidad de" not in res.text

@@ -18,6 +18,7 @@ from app.schemas.common import DataResponse, PageMeta, PaginatedResponse
 from app.schemas.team import (
     InviteMethod,
     MyPermissionsOut,
+    ShareableUnitOut,
     ShareStatus,
     TeamActivateRequest,
     TeamCreate,
@@ -495,6 +496,32 @@ def list_shares(
 
     rows = TeamShareService.list_shares(db, team_id, member_id, share_status)
     return DataResponse(data=[_build_share_out(team, s, m) for s, m in rows])
+
+
+@router.get(
+    "/{team_id}/shareable-units",
+    response_model=DataResponse[list[ShareableUnitOut]],
+)
+def list_shareable_units(
+    team_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user_full),
+):
+    """Unidades que el usuario puede compartir hoy en el team (NEXUS-S3-05e).
+
+    Cada una cumple `can_share_unit`, la misma regla del POST de shares. Team
+    ajeno, de otra marca, no miembro o membresía vencida: 404. Lista vacía:
+    200. Solo lectura: sin commit, Kafka ni Valkey."""
+    team, _member = TeamService.require_active_member_in_tenant_or_404(
+        db, team_id, current_user
+    )
+    rows = TeamShareService.list_shareable_units(db, team, current_user)
+    return DataResponse(
+        data=[
+            ShareableUnitOut(unit_id=unit.id, name=unit.name, plate=plate)
+            for unit, plate in rows
+        ]
+    )
 
 
 @router.post(

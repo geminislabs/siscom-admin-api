@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.utils.datetime import as_naive_utc, utcnow
 
@@ -440,3 +440,26 @@ class TeamShareOut(BaseModel):
     is_effective: bool
     created_at: datetime
     updated_at: datetime
+
+
+class ShareableUnitOut(BaseModel):
+    """Una unidad que el usuario puede compartir hoy en el team
+    (NEXUS-S3-05e, `GET /teams/{id}/shareable-units`).
+
+    No expone `organization_id` ni ningún otro id de organización o cuenta.
+    `plate` es `None` si la unidad no tiene `vehicle_profile` o placa.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "unit_id": "def45678-e89b-12d3-a456-426614174000",
+                "name": "Camión 01",
+                "plate": "ABC-123-D",
+            }
+        }
+    )
+
+    unit_id: UUID
+    name: str
+    plate: Optional[str] = None

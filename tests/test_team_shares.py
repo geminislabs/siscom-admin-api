@@ -14,7 +14,9 @@ from app.models.organization import Organization
 from app.models.organization_user import OrganizationRole, OrganizationUser
 from app.models.team import Team, TeamInvite, TeamMember
 from app.models.unit import Unit
+from app.models.unit_profile import UnitProfile
 from app.models.user import User
+from app.models.vehicle_profile import VehicleProfile
 from app.services.team_share_service import (
     MEMBERSHIP_EXPIRED,
     SHARE_ALREADY_EXISTS,
@@ -23,6 +25,8 @@ from app.services.team_share_service import (
     SHARE_REVOKED,
     TEAM_EXPIRED,
     VEHICLE_SHARE_REQUIRES_ORG_OWNER,
+    TeamShareService,
+    can_share_unit,
 )
 from app.utils.datetime import utcnow
 
@@ -982,3 +986,426 @@ def test_modelo_y_migracion_048_declaran_las_mismas_restricciones():
     for col in ("team_id", "member_id", "source_type", "unit_id", "expires_at"):
         assert col in table.c and col in sql
     assert "membership_expires_at" in sql and "team.members" in sql
+
+
+def test_can_share_unit_es_la_regla_unica(
+    db_session,
+    authenticated_client,
+    test_user_data,
+    org_member,
+    test_unit_data,
+    foreign_unit,
+    mock_kafka_producer,
+):
+    """NEXUS-S3-05e: la regla pura que comparten el POST y shareable-units."""
+    team_id = _create_team(authenticated_client)
+    team = db_session.get(Team, team_id)
+    owner = db_session.get(User, test_user_data.id)
+
+    assert can_share_unit(db_session, team, owner, test_unit_data) is True
+    # Sin unidad, de otra marca o no-owner de su organización: no.
+    assert can_share_unit(db_session, team, owner, None) is False
+    assert can_share_unit(db_session, team, owner, foreign_unit) is False
+    assert can_share_unit(db_session, team, org_member, test_unit_data) is False
+
+    test_unit_data.deleted_at = utcnow()
+    db_session.flush()
+    assert can_share_unit(db_session, team, owner, test_unit_data) is False
+
+
+# --- NEXUS-S3-05e: consulta de shareable-units ---
+
+
+def _unit(db, org_id, name, plate=None, deleted=False) -> Unit:
+    unit = Unit(id=uuid4(), organization_id=org_id, name=name)
+    if deleted:
+        unit.deleted_at = utcnow()
+    db.add(unit)
+    db.flush()
+    if plate is not None:
+        db.add(UnitProfile(unit_id=unit.id, unit_type="vehicle"))
+        db.flush()
+        db.add(VehicleProfile(unit_id=unit.id, plate=plate))
+    db.commit()
+    return unit
+
+
+def test_list_shareable_units_filtra_ordena_y_trae_placa(
+    db_session,
+    authenticated_client,
+    test_user_data,
+    test_organization_data,
+    test_unit_data,
+    foreign_unit,
+    mock_kafka_producer,
+):
+    org_id = test_organization_data.id
+    zeta = _unit(db_session, org_id, "Zeta", plate="ZZZ-999")
+    alfa_1 = _unit(db_session, org_id, "Alfa")
+    alfa_2 = _unit(db_session, org_id, "Alfa", plate="AAA-111")
+    _unit(db_session, org_id, "Borrada", deleted=True)
+    # Otra organización de la misma marca donde el usuario no es owner.
+    otra_org = Organization(
+        id=uuid4(),
+        account_id=test_organization_data.account_id,
+        name="Org hermana",
+        status="ACTIVE",
+    )
+    db_session.add(otra_org)
+    db_session.commit()
+    _unit(db_session, otra_org.id, "Hermana")
+
+    team_id = _create_team(authenticated_client)
+    team = db_session.get(Team, team_id)
+    owner = db_session.get(User, test_user_data.id)
+
+    def listado():
+        db_session.expire_all()
+        return [
+            (u.id, p)
+            for u, p in TeamShareService.list_shareable_units(db_session, team, owner)
+        ]
+
+    alfas = sorted([(alfa_1.id, None), (alfa_2.id, "AAA-111")], key=lambda r: r[0])
+    esperado = [*alfas, (test_unit_data.id, None), (zeta.id, "ZZZ-999")]
+    assert listado() == esperado
+
+    # Un share vivo (active o paused) la saca; revocado la devuelve.
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+    res = _share(
+        authenticated_client, team_id, me, source_type="vehicle", unit_id=str(zeta.id)
+    )
+    assert res.status_code == 201
+    url = f"/api/v1/teams/{team_id}/shares/{res.json()['data']['id']}"
+    assert zeta.id not in [u for u, _ in listado()]
+    assert authenticated_client.patch(url, json={"status": "paused"}).status_code == 200
+    assert zeta.id not in [u for u, _ in listado()]
+    assert (
+        authenticated_client.patch(url, json={"status": "revoked"}).status_code == 200
+    )
+    assert listado() == esperado
+
+    # Un share `none` no excluye ninguna unidad.
+    assert (
+        _share(authenticated_client, team_id, me, source_type="none").status_code == 201
+    )
+    assert listado() == esperado
+
+    # Cada fila cumple la regla única; las ajenas nunca aparecen.
+    for unit, _ in TeamShareService.list_shareable_units(db_session, team, owner):
+        assert can_share_unit(db_session, team, owner, unit)
+    assert foreign_unit.id not in [u for u, _ in listado()]
+
+
+def test_list_shareable_units_vacio_para_quien_no_es_owner(
+    db_session,
+    authenticated_client,
+    test_user_data,
+    org_member,
+    test_unit_data,
+    mock_kafka_producer,
+):
+    team_id = _create_team(authenticated_client)
+    team = db_session.get(Team, team_id)
+    assert TeamShareService.list_shareable_units(db_session, team, org_member) == []
+
+
+def test_list_shareable_units_no_hace_n_mas_1(
+    db_session,
+    _engine,
+    authenticated_client,
+    test_user_data,
+    test_organization_data,
+    mock_kafka_producer,
+):
+    from sqlalchemy import event
+
+    for i in range(6):
+        _unit(db_session, test_organization_data.id, f"U{i}", plate=f"P{i}")
+    team_id = _create_team(authenticated_client)
+    team = db_session.get(Team, team_id)
+    owner = db_session.get(User, test_user_data.id)
+    assert owner.organization_memberships  # carga perezosa fuera de la medición
+
+    sentencias = []
+
+    def contar(conn, cursor, statement, *args):
+        if statement.lstrip().upper().startswith("SELECT"):
+            sentencias.append(statement)
+
+    event.listen(_engine, "before_cursor_execute", contar)
+    try:
+        filas = TeamShareService.list_shareable_units(db_session, team, owner)
+    finally:
+        event.remove(_engine, "before_cursor_execute", contar)
+    assert len(filas) == 6
+    assert len(sentencias) == 1, sentencias
+
+
+# --- GET /teams/{id}/shareable-units (NEXUS-S3-05e) ---
+
+
+def test_endpoint_shareable_units_lista_y_excluye_lo_compartido(
+    authenticated_client, test_user_data, test_unit_data, mock_kafka_producer
+):
+    team_id = _create_team(authenticated_client)
+    url = f"/api/v1/teams/{team_id}/shareable-units"
+    mock_kafka_producer.publish_team_event.reset_mock()
+
+    res = authenticated_client.get(url)
+    assert res.status_code == status.HTTP_200_OK, res.text
+    data = res.json()["data"]
+    assert [u["unit_id"] for u in data] == [str(test_unit_data.id)]
+    assert set(data[0]) == {"unit_id", "name", "plate"}
+    mock_kafka_producer.publish_team_event.assert_not_called()
+
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+    created = _share(
+        authenticated_client,
+        team_id,
+        me,
+        source_type="vehicle",
+        unit_id=str(test_unit_data.id),
+    )
+    assert created.status_code == status.HTTP_201_CREATED
+
+    res = authenticated_client.get(url)
+    assert res.status_code == status.HTTP_200_OK
+    assert res.json() == {"data": []}
+
+
+def test_endpoint_shareable_units_no_miembro_da_404(
+    authenticated_client, test_user_data, org_member, mock_kafka_producer
+):
+    team_id = _create_team(authenticated_client)
+    _act_as(org_member)
+    res = authenticated_client.get(f"/api/v1/teams/{team_id}/shareable-units")
+    assert res.status_code == status.HTTP_404_NOT_FOUND
+    assert res.json()["detail"] == "Team no encontrado"
+
+
+# --- T8: contrato HTTP de shareable-units (NEXUS-S3-05e) ---
+
+
+def _shareable(client, team_id):
+    return client.get(f"/api/v1/teams/{team_id}/shareable-units")
+
+
+def test_endpoint_shareable_units_lista_vacia_es_200(
+    authenticated_client, test_user_data, mock_kafka_producer
+):
+    # Owner sin unidades en su organización: 200 con data vacía, no 404.
+    team_id = _create_team(authenticated_client)
+    res = _shareable(authenticated_client, team_id)
+    assert res.status_code == status.HTTP_200_OK, res.text
+    assert res.json() == {"data": []}
+
+
+def test_endpoint_shareable_units_contrato_orden_exclusiones_y_placa(
+    db_session,
+    authenticated_client,
+    test_user_data,
+    test_organization_data,
+    foreign_unit,
+    mock_kafka_producer,
+):
+    org_id = test_organization_data.id
+    beta = _unit(db_session, org_id, "Beta")  # sin vehicle_profile → plate null
+    alfa_a = _unit(db_session, org_id, "Alfa", plate="AAA-111")
+    alfa_b = _unit(db_session, org_id, "Alfa")
+    _unit(db_session, org_id, "Borrada", plate="DEL-000", deleted=True)
+    activa = _unit(db_session, org_id, "Con share activo", plate="ACT-1")
+    pausada = _unit(db_session, org_id, "Con share pausado")
+    revocada = _unit(db_session, org_id, "Con share revocado", plate="REV-1")
+
+    team_id = _create_team(authenticated_client)
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+
+    def compartir(unit):
+        res = _share(
+            authenticated_client,
+            team_id,
+            me,
+            source_type="vehicle",
+            unit_id=str(unit.id),
+        )
+        assert res.status_code == status.HTTP_201_CREATED, res.text
+        return f"/api/v1/teams/{team_id}/shares/{res.json()['data']['id']}"
+
+    compartir(activa)
+    url_pausada = compartir(pausada)
+    url_revocada = compartir(revocada)
+    assert (
+        authenticated_client.patch(url_pausada, json={"status": "paused"}).status_code
+        == 200
+    )
+    assert (
+        authenticated_client.patch(url_revocada, json={"status": "revoked"}).status_code
+        == 200
+    )
+
+    res = _shareable(authenticated_client, team_id)
+    assert res.status_code == status.HTTP_200_OK, res.text
+    body = res.json()
+    assert set(body) == {"data"}
+    data = body["data"]
+
+    # Ninguna fila expone organization_id (ni ninguna otra clave fuera del contrato).
+    assert "organization_id" not in res.text
+    assert all(set(u) == {"unit_id", "name", "plate"} for u in data)
+
+    # Orden por name y, a igualdad de name, por unit_id.
+    alfas = sorted(
+        [(str(alfa_a.id), "Alfa", "AAA-111"), (str(alfa_b.id), "Alfa", None)],
+        key=lambda r: r[0],
+    )
+    esperado = [
+        *alfas,
+        (str(beta.id), "Beta", None),
+        (str(revocada.id), "Con share revocado", "REV-1"),  # revocado reaparece
+    ]
+    assert [(u["unit_id"], u["name"], u["plate"]) for u in data] == esperado
+
+    # Fuera: borrada, share activo, share pausado y la unidad de otra marca.
+    ids = {u["unit_id"] for u in data}
+    assert str(activa.id) not in ids
+    assert str(pausada.id) not in ids
+    assert str(foreign_unit.id) not in ids
+
+
+def _team_inexistente(client, db_session, owner, team_id, outsider):
+    return str(uuid4()), owner
+
+
+def _no_miembro(client, db_session, owner, team_id, outsider):
+    return team_id, outsider
+
+
+def _membresia_vencida(client, db_session, owner, team_id, outsider):
+    me = _my_member_id(client, team_id, owner.id)
+    member = db_session.get(TeamMember, me)
+    member.expires_at = utcnow() - timedelta(seconds=1)
+    db_session.commit()
+    return team_id, owner
+
+
+@pytest.mark.parametrize(
+    "preparar",
+    [
+        pytest.param(_team_inexistente, id="team-inexistente"),
+        pytest.param(_no_miembro, id="no-miembro"),
+        pytest.param(_membresia_vencida, id="membresia-vencida"),
+    ],
+)
+def test_endpoint_shareable_units_404(
+    db_session,
+    authenticated_client,
+    test_user_data,
+    test_unit_data,
+    org_member,
+    mock_kafka_producer,
+    preparar,
+):
+    team_id = _create_team(authenticated_client)
+    objetivo, quien = preparar(
+        authenticated_client, db_session, test_user_data, team_id, org_member
+    )
+    _act_as(quien)
+    res = _shareable(authenticated_client, objetivo)
+    assert res.status_code == status.HTTP_404_NOT_FOUND, res.text
+    assert res.json()["detail"] == "Team no encontrado"
+    assert str(test_unit_data.id) not in res.text
+
+
+# --- T9: coherencia lista ↔ POST (NEXUS-S3-05e, criterio 4) ---
+
+
+def _unidad_propia(db_session, org, user, foreign_unit):
+    # Org donde el usuario es OWNER: aparece en la lista y el POST da 201.
+    return _unit(db_session, org.id, "Propia", plate="OWN-1")
+
+
+def _unidad_org_hermana_como_member(db_session, org, user, foreign_unit):
+    # Misma marca, pero en una org donde el usuario solo es MEMBER.
+    hermana = Organization(
+        id=uuid4(), account_id=org.account_id, name="Org hermana", status="ACTIVE"
+    )
+    db_session.add(hermana)
+    db_session.commit()
+    db_session.add(
+        OrganizationUser(
+            organization_id=hermana.id,
+            user_id=user.id,
+            role=OrganizationRole.MEMBER.value,
+        )
+    )
+    db_session.commit()
+    db_session.expire_all()
+    return _unit(db_session, hermana.id, "Hermana")
+
+
+def _unidad_otra_marca(db_session, org, user, foreign_unit):
+    # Cuenta (marca) distinta a la del team.
+    return foreign_unit
+
+
+@pytest.mark.parametrize(
+    "preparar, listada, post_status, post_detail",
+    [
+        pytest.param(
+            _unidad_propia, True, status.HTTP_201_CREATED, None, id="listada-201"
+        ),
+        pytest.param(
+            _unidad_org_hermana_como_member,
+            False,
+            status.HTTP_403_FORBIDDEN,
+            VEHICLE_SHARE_REQUIRES_ORG_OWNER,
+            id="misma-marca-no-owner-403",
+        ),
+        pytest.param(
+            _unidad_otra_marca,
+            False,
+            status.HTTP_404_NOT_FOUND,
+            None,
+            id="otra-marca-404",
+        ),
+    ],
+)
+def test_shareable_units_coincide_con_el_post(
+    db_session,
+    authenticated_client,
+    test_user_data,
+    test_organization_data,
+    foreign_unit,
+    mock_kafka_producer,
+    preparar,
+    listada,
+    post_status,
+    post_detail,
+):
+    """Lo que GET shareable-units ofrece es exactamente lo que el POST acepta."""
+    unit = preparar(db_session, test_organization_data, test_user_data, foreign_unit)
+    unit_id = str(unit.id)
+
+    team_id = _create_team(authenticated_client)
+    me = _my_member_id(authenticated_client, team_id, test_user_data.id)
+
+    res = _shareable(authenticated_client, team_id)
+    assert res.status_code == status.HTTP_200_OK, res.text
+    ids = [u["unit_id"] for u in res.json()["data"]]
+    assert (unit_id in ids) is listada
+    if post_status == status.HTTP_404_NOT_FOUND:
+        # Lo de otra marca no se filtra ni por el texto de la respuesta.
+        assert unit_id not in res.text
+
+    res = _share(
+        authenticated_client, team_id, me, source_type="vehicle", unit_id=unit_id
+    )
+    assert res.status_code == post_status, res.text
+    if post_detail is not None:
+        assert res.json()["detail"] == post_detail
+    if post_status == status.HTTP_404_NOT_FOUND:
+        assert unit_id not in res.text
+
+    # La regla: estar en la lista ⇔ el POST da 201.
+    assert (unit_id in ids) is (res.status_code == status.HTTP_201_CREATED)
