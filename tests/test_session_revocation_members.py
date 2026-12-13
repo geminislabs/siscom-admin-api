@@ -168,6 +168,14 @@ def test_rollback_descarta_outbox_y_no_toca_valkey(db_session, escena, espia):
 
 def test_cambios_sin_terminar_membresia_no_encolan(db_session, escena, espia):
     miembro = _viewer_member(db_session, escena)
+    # Con fecha previa, para que el cambio sea alargar: de NULL a una fecha
+    # cuenta como acortar y revoca (NEXUS-S3-05b2, T7).
+    miembro.expires_at = NOW + timedelta(days=5)
+    db_session.commit()
+    db_session.refresh(miembro)
+    db_session.execute(RevocationOutbox.__table__.delete())
+    _limpiar_info(db_session)
+    espia.revocadas.clear()
 
     miembro.role = TeamRole.ADMIN.value
     miembro.expires_at = NOW + timedelta(days=10)

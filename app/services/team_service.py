@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.models.team import (
     MembershipEndReason,
     Team,
+    TeamInvite,
     TeamMember,
     TeamShare,
     TeamVisibilityRule,
@@ -73,6 +74,11 @@ def can_manage_visibility_rules(role: TeamRole) -> bool:
 
 
 def can_delete_team(role: TeamRole) -> bool:
+    return role == TeamRole.OWNER
+
+
+def can_suspend_team(role: TeamRole) -> bool:
+    """Suspender corta todo lo compartido del team (NEXUS-S3-05b2): solo OWNER."""
     return role == TeamRole.OWNER
 
 
@@ -151,6 +157,16 @@ def _get_default_visibility_rules(team_type: TeamType) -> list[dict]:
             },
         ]
     return []
+
+
+def _team_vencido(team: Team, now: Optional[datetime] = None) -> bool:
+    """Definición única de «team vencido»: status EXPIRED, o un `expires_at`
+    que ya pasó (`is_within` compara en UTC naive)."""
+    if team.status == TeamStatus.EXPIRED.value:
+        return True
+    return team.expires_at is not None and not is_within(
+        team.expires_at, now if now is not None else utcnow()
+    )
 
 
 class TeamService:
@@ -395,12 +411,27 @@ class TeamService:
         db: Session,
         team: Team,
         payload: TeamUpdate,
+        actor_id: Optional[UUID] = None,
     ) -> Team:
+        """Actualiza un team. Si el team está vencido (`_team_vencido`) y el
+        payload trae `expires_at`, primero depura (`purge_team`) y después
+        aplica la fecha, en la misma transacción. Un team EXPIRED con un
+        `expires_at` futuro revive como ACTIVE; uno SUSPENDED se queda
+        SUSPENDED (solo `/activate` levanta una suspensión). Con un team
+        vigente no se depura nada."""
         if team.status == TeamStatus.DELETED.value:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="No se puede actualizar un team eliminado",
             )
+
+        now = utcnow()
+        if payload.expires_at is not None and _team_vencido(team, now):
+            TeamService.purge_team(db, team, actor_id=actor_id)
+            if team.status == TeamStatus.EXPIRED.value and is_within(
+                payload.expires_at, now
+            ):
+                team.status = TeamStatus.ACTIVE.value
 
         if payload.name is not None:
             team.name = payload.name
@@ -413,18 +444,21 @@ class TeamService:
         if payload.metadata is not None:
             team.team_metadata = payload.metadata
 
-        team.updated_at = utcnow()
+        team.updated_at = now
         db.commit()
         db.refresh(team)
         return team
 
     @staticmethod
-    def suspend_team(db: Session, team: Team) -> Team:
+    def suspend_team(db: Session, team: Team, actor_id: Optional[UUID] = None) -> Team:
+        """Suspende un team activo. Depura (`purge_team`) en la misma
+        transacción, antes del único `commit` que cambia el status."""
         if team.status != TeamStatus.ACTIVE.value:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Solo se pueden suspender teams activos",
             )
+        TeamService.purge_team(db, team, actor_id=actor_id)
         team.status = TeamStatus.SUSPENDED.value
         team.updated_at = utcnow()
         db.commit()
@@ -433,8 +467,15 @@ class TeamService:
 
     @staticmethod
     def activate_team(
-        db: Session, team: Team, new_expires_at: Optional[datetime] = None
+        db: Session,
+        team: Team,
+        new_expires_at: Optional[datetime] = None,
+        actor_id: Optional[UUID] = None,
     ) -> Team:
+        """Reactiva un team. Si no estaba ACTIVE (SUSPENDED o EXPIRED) o está
+        vencido por reloj, depura (`purge_team`, idempotente) antes de aplicar
+        el nuevo `expires_at` y el status ACTIVE, en un único `commit`: el team
+        revive solo con sus OWNER. Activar un team ACTIVE y vigente no depura."""
         if team.status == TeamStatus.DELETED.value:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -448,6 +489,9 @@ class TeamService:
                 detail="El team ha expirado. Proporciona un nuevo expires_at",
             )
 
+        if team.status != TeamStatus.ACTIVE.value or _team_vencido(team, now):
+            TeamService.purge_team(db, team, actor_id=actor_id)
+
         if new_expires_at:
             team.expires_at = new_expires_at
 
@@ -458,7 +502,9 @@ class TeamService:
         return team
 
     @staticmethod
-    def expire_team(db: Session, team: Team) -> Team:
+    def expire_team(db: Session, team: Team, actor_id: Optional[UUID] = None) -> Team:
+        """Marca como EXPIRED un team activo cuyo reloj ya venció. Depura
+        (`purge_team`) en la misma transacción, antes del único `commit`."""
         now = utcnow()
         if team.status != TeamStatus.ACTIVE.value:
             raise HTTPException(
@@ -470,6 +516,7 @@ class TeamService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="El team aún no ha expirado",
             )
+        TeamService.purge_team(db, team, actor_id=actor_id)
         team.status = TeamStatus.EXPIRED.value
         team.updated_at = now
         db.commit()
@@ -477,7 +524,10 @@ class TeamService:
         return team
 
     @staticmethod
-    def delete_team(db: Session, team: Team) -> None:
+    def delete_team(db: Session, team: Team, actor_id: Optional[UUID] = None) -> None:
+        """Borrado lógico: depura (`purge_team`) y pasa a DELETED en un único
+        `commit`. Nunca hace DELETE de filas (inv-aa3bb2c7)."""
+        TeamService.purge_team(db, team, actor_id=actor_id)
         team.status = TeamStatus.DELETED.value
         team.updated_at = utcnow()
         db.commit()
@@ -579,6 +629,8 @@ class TeamService:
         member: TeamMember,
         reason: MembershipEndReason | str,
         actor_id: Optional[UUID] = None,
+        *,
+        flush: bool = True,
     ) -> TeamMember:
         """Termina una membresía sin borrarla (NEXUS-S3-05b1, inv-aa3bb2c7).
 
@@ -589,6 +641,9 @@ class TeamService:
         shares sin escribir nunca en Valkey desde aquí. Hace `flush` y no
         `commit` (el commit es de quien lo llama). Idempotente: si `ended_at`
         ya tiene valor, no hace nada.
+
+        Con `flush=False` deja los cambios pendientes para que quien la llama
+        (p. ej. `purge_team`) los confirme todos en un único `db.flush()`.
         """
         reason_value = MembershipEndReason(reason).value
         if member.ended_at is not None:
@@ -611,8 +666,75 @@ class TeamService:
         for share in live_shares:
             share.status = ShareStatus.REVOKED.value
             share.updated_at = now
-        db.flush()
+        if flush:
+            db.flush()
         return member
+
+    @staticmethod
+    def purge_team(db: Session, team: Team, actor_id: Optional[UUID] = None) -> None:
+        """Depura un team para que solo sigan sus OWNER (NEXUS-S3-05b2).
+
+        La usan suspender, vencer, borrar y revivir (activar o PATCH sobre un
+        team vencido):
+
+        1. Termina con `end_membership(..., TEAM_PURGED)` cada membresía no
+           terminada (`not_ended_filter()`) cuyo rol no es OWNER. Los OWNER
+           conservan su membresía.
+        2. Pasa a `'revoked'` todos los shares del team con `status !=
+           'revoked'`, también los de los OWNER.
+        3. Desactiva (`is_active=False`) las invitaciones activas del team.
+        4. Un solo `db.flush()`; sin `commit`, sin DELETE y sin tocar Valkey:
+           `session_revocation` (before_flush → `revocation_outbox` →
+           after_commit) revoca tras el commit de quien la llama
+           (inv-aa3bb2c7, inv-3f617d0b).
+
+        Idempotente: una segunda llamada no encuentra nada que cambiar y no
+        inserta filas en el outbox.
+        """
+        now = utcnow()
+        # Todas las lecturas van antes de mutar nada para no provocar autoflush
+        # intermedios; `no_autoflush` cubre la consulta interna de
+        # `end_membership`, así todo sale en el único `flush` del final.
+        with db.no_autoflush:
+            members = (
+                db.query(TeamMember)
+                .filter(
+                    TeamMember.team_id == team.id,
+                    not_ended_filter(),
+                    TeamMember.role != TeamRole.OWNER.value,
+                )
+                .all()
+            )
+            live_shares = (
+                db.query(TeamShare)
+                .filter(
+                    TeamShare.team_id == team.id,
+                    TeamShare.status != ShareStatus.REVOKED.value,
+                )
+                .all()
+            )
+            active_invites = (
+                db.query(TeamInvite)
+                .filter(TeamInvite.team_id == team.id, TeamInvite.is_active.is_(True))
+                .all()
+            )
+
+            for member in members:
+                TeamService.end_membership(
+                    db,
+                    member,
+                    MembershipEndReason.TEAM_PURGED,
+                    actor_id=actor_id,
+                    flush=False,
+                )
+            for share in live_shares:
+                if share.status != ShareStatus.REVOKED.value:
+                    share.status = ShareStatus.REVOKED.value
+                    share.updated_at = now
+            for invite in active_invites:
+                invite.is_active = False
+
+        db.flush()
 
     @staticmethod
     def remove_member(

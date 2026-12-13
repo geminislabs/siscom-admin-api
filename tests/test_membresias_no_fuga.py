@@ -14,9 +14,10 @@ ser ex-miembro / vencido:
    no crea ningún share.
 3. El data token de B (`POST /api/v1/auth/data-token`) no incluye la unidad ni
    el dispositivo compartidos de A (`unit_a.unit_ref` / `device_a.device_ref`),
-   mientras que en los 5 casos con `ended_at` el alcance previo de B queda
-   revocado en el stub de Valkey (`:revoked = 'membership_ended'`) después del
-   commit (nunca antes, inv-3f617d0b).
+   mientras que en los 6 casos el alcance previo de B queda revocado en el
+   stub de Valkey después del commit (nunca antes, inv-3f617d0b): con
+   `:revoked = 'membership_ended'` si se termina directamente, o
+   `'membership_shortened'` si antes se acortó su `expires_at` (NEXUS-S3-05b2).
 4. `GET /api/v1/teams/{id}/shareable-units` de B no responde 200 con unidades
    (responde 404 sin filtrar nombres ni IDs).
 """
@@ -387,10 +388,12 @@ CASOS_NO_FUGA = [
         True,
         id="ended-user_removed",
     ),
+    # Poner `expires_at` en el pasado acorta la membresía: revoca al momento
+    # con `membership_shortened` (NEXUS-S3-05b2, T7).
     pytest.param(
         "vencida_sin_terminar",
         None,
-        False,
+        True,
         id="vencida-sin-terminar",
     ),
 ]
@@ -481,7 +484,15 @@ def test_ex_miembro_no_recibe_fugas_en_ningun_camino(
     if espera_revocacion_valkey:
         assert dev_key_previo not in valkey.hashes
         assert unit_key_previo not in valkey.hashes
-        assert valkey.strings[revoked_key(scope_ref_previo)] == "membership_ended"
+        # Los casos que vencen la membresía primero la acortan (`expires_at`
+        # al pasado): B queda revocado en ese momento (NEXUS-S3-05b2, T7).
+        marca = (
+            "membership_shortened"
+            if caso
+            in (MembershipEndReason.MEMBERSHIP_EXPIRED.value, "vencida_sin_terminar")
+            else "membership_ended"
+        )
+        assert valkey.strings[revoked_key(scope_ref_previo)] == marca
         assert valkey.ttls[revoked_key(scope_ref_previo)] == revoked_marker_ttl()
         assert _filas_outbox(db_session) == []
 

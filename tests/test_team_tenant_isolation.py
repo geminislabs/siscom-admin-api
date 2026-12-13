@@ -587,3 +587,75 @@ def test_owner_de_otra_marca_no_ve_shareable_units_del_team(
     assert str(unit_x.id) not in res.text
     assert str(unit_y.id) not in res.text
     assert "Unidad de" not in res.text
+
+
+# --- NEXUS-S3-05b2 T5: /suspend solo OWNER ---
+
+
+def _filas_del_team(db_session, team_id):
+    db_session.expire_all()
+    team = db_session.get(Team, team_id)
+    miembros = [
+        (m.id, m.role, m.ended_at)
+        for m in db_session.query(TeamMember).filter_by(team_id=team_id).all()
+    ]
+    invites = [
+        (i.id, i.is_active)
+        for i in db_session.query(TeamInvite).filter_by(team_id=team_id).all()
+    ]
+    return team.status, sorted(miembros, key=str), sorted(invites, key=str)
+
+
+def test_admin_de_la_misma_marca_no_puede_suspender(
+    authenticated_client, db_session, insider, mock_kafka_producer
+):
+    team_id = _create_team(authenticated_client)
+    _create_invite(authenticated_client, team_id)
+    _insert_legacy_member(db_session, team_id, insider, role="ADMIN")
+    antes = _filas_del_team(db_session, team_id)
+    mock_kafka_producer.publish_team_event.reset_mock()
+
+    _act_as(insider)
+    res = authenticated_client.post(f"/api/v1/teams/{team_id}/suspend")
+
+    assert res.status_code == status.HTTP_403_FORBIDDEN
+    assert res.json()["detail"] == "Solo el OWNER puede suspender el team"
+    assert _filas_del_team(db_session, team_id) == antes
+    assert antes[0] == "ACTIVE"
+    mock_kafka_producer.publish_team_event.assert_not_called()
+
+
+def test_owner_de_la_misma_marca_si_puede_suspender(
+    authenticated_client, db_session, insider, mock_kafka_producer
+):
+    team_id = _create_team(authenticated_client)
+    _insert_legacy_member(db_session, team_id, insider, role="OWNER")
+
+    _act_as(insider)
+    res = authenticated_client.post(f"/api/v1/teams/{team_id}/suspend")
+
+    assert res.status_code == status.HTTP_200_OK
+    assert res.json()["data"]["status"] == "SUSPENDED"
+
+
+@pytest.mark.parametrize("rol", [None, "OWNER"])
+def test_otra_marca_no_suspende_y_conserva_su_codigo(
+    authenticated_client, db_session, outsider, mock_kafka_producer, rol
+):
+    """Otra marca recibe el mismo 403 de antes (no miembro o TENANT_MISMATCH),
+    nunca el 403 de rol, y el team no cambia."""
+    team_id = _create_team(authenticated_client)
+    _create_invite(authenticated_client, team_id)
+    if rol:
+        _insert_legacy_member(db_session, team_id, outsider, role=rol)
+    antes = _filas_del_team(db_session, team_id)
+    mock_kafka_producer.publish_team_event.reset_mock()
+
+    _act_as(outsider)
+    res = authenticated_client.post(f"/api/v1/teams/{team_id}/suspend")
+
+    assert res.status_code == status.HTTP_403_FORBIDDEN
+    esperado = TENANT_MISMATCH if rol else "No eres miembro de este team"
+    assert res.json()["detail"] == esperado
+    assert _filas_del_team(db_session, team_id) == antes
+    mock_kafka_producer.publish_team_event.assert_not_called()

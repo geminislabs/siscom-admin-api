@@ -161,10 +161,31 @@ Reglas:
 
 - No se permite actualizar si el team esta `DELETED`.
 - Validaciones de fechas aplican igual que en create.
+- **Team vencido** (status `EXPIRED`, o `expires_at` ya pasado aunque siga `ACTIVE`)
+  y el payload trae `expires_at`: primero se **depura** el team (ver
+  [Depuracion del team](#depuracion-del-team-nexus-s3-05b2)) y despues se aplica la
+  fecha, en la misma transaccion. Si el status era `EXPIRED` y la nueva fecha es
+  futura, el team **revive** como `ACTIVE`, solo con sus `OWNER`.
+- `PATCH` **nunca levanta una suspension**: un team `SUSPENDED` sigue `SUSPENDED`
+  aunque reciba un `expires_at` futuro. Solo `POST /activate` lo reactiva.
+- **Team vigente:** `PATCH` no depura nada. Si acorta `expires_at`, revoca los shares
+  activos del team (ver [Acortar y alargar relojes](#acortar-y-alargar-relojes-nexus-s3-05b2));
+  si lo alarga o lo quita (`null`), no revoca nada.
 
 ### POST /api/v1/teams/{team_id}/suspend
 
-Permiso: `OWNER` o `ADMIN`.
+Permiso: **solo `OWNER`**.
+
+- `ADMIN` (y cualquier otro rol del team) recibe `403` con
+  `detail: "Solo el OWNER puede suspender el team"`.
+- La marca se comprueba antes que el rol: un usuario de otra cuenta recibe el mismo
+  `403` de siempre (no miembro o `TENANT_MISMATCH`), nunca `404`. En ningun caso de
+  `403` cambia el team ni sus filas.
+- Solo se suspenden teams `ACTIVE` (si no, `400`).
+
+Efecto, en una sola transaccion: **depura** el team (ver
+[Depuracion del team](#depuracion-del-team-nexus-s3-05b2)) y pasa el status a
+`SUSPENDED`. El evento `TEAM_SUSPENDED` se publica despues del commit.
 
 ### POST /api/v1/teams/{team_id}/activate
 
@@ -182,6 +203,16 @@ Reglas:
 
 - No activa si el team esta `DELETED`.
 - Si `expires_at` esta en el pasado, responde conflicto.
+- Si el team esta vencido por reloj y no se envia un `expires_at` nuevo, responde
+  `400`.
+- Si el team **no esta `ACTIVE`** (`SUSPENDED` o `EXPIRED`) o esta vencido por reloj,
+  antes de revivirlo se **depura** (ver
+  [Depuracion del team](#depuracion-del-team-nexus-s3-05b2)). Despues aplica el
+  `expires_at` nuevo y pasa a `ACTIVE`, todo en un unico commit: el team **revive
+  solo con sus `OWNER`**. Los antiguos miembros y viewers tienen que ser reinvitados
+  y los shares creados de nuevo.
+- Esto vale tambien para un team que vencio por reloj mientras estaba suspendido.
+- Activar un team ya `ACTIVE` y vigente no depura nada.
 
 ### POST /api/v1/teams/{team_id}/expire
 
@@ -189,11 +220,52 @@ Permiso: `OWNER` o `ADMIN`.
 
 Regla: solo expira si status es `ACTIVE` y `expires_at <= now`.
 
+Efecto, en una sola transaccion: **depura** el team y pasa a `EXPIRED`.
+
 ### DELETE /api/v1/teams/{team_id}
 
 Permiso: `OWNER`.
 
-Realiza eliminacion logica (`status = DELETED`).
+Realiza eliminacion logica (`status = DELETED`), precedida de la **depuracion** del
+team en la misma transaccion. El evento `TEAM_DELETED` se publica despues del commit.
+
+### Depuracion del team (NEXUS-S3-05b2)
+
+Suspender, vencer (`/expire`), borrar y revivir un team vencido o suspendido
+(`/activate`, `PATCH` con `expires_at`) depuran el team en la misma transaccion que
+cambia su status:
+
+1. **Membresias:** toda membresia no terminada cuyo rol no es `OWNER` se termina
+   (`ended_at = now`, `ended_reason = "team_purged"`). Los `OWNER` conservan la suya.
+2. **Shares:** **todos** los shares del team que no estan `revoked` (tambien los de
+   los `OWNER`) pasan a `revoked`.
+3. **Invitaciones:** todas las invitaciones activas del team se desactivan
+   (`is_active = false`); su token deja de servir.
+
+Garantias:
+
+- Nada se borra: las filas de `team_members` y `team_shares` se conservan como
+  historial (el conteo nunca baja).
+- Es idempotente: depurar un team ya depurado no cambia nada.
+- La revocacion en Valkey (`dt:scope:<ref>:revoked`) ocurre **despues del commit**,
+  via `revocation_outbox`. Si Valkey falla, las filas quedan pendientes y se vacian al
+  inicio del siguiente `POST /auth/data-token`, antes de emitir el token. El token
+  nuevo de un ex-viewer ya no incluye las unidades que le compartian.
+
+### Acortar y alargar relojes (NEXUS-S3-05b2)
+
+Acortar un reloj revoca en el acto; alargarlo no revoca nada.
+
+| Cambio | Efecto | `reason` en `revocation_outbox` |
+| ------ | ------ | ------------------------------- |
+| Acortar `teams.expires_at` (de `null` a una fecha, o a una fecha anterior) | Se revoca el alcance de los viewers de todos los shares `active` del team | `team_shortened` |
+| Acortar `members.expires_at` de una membresia viva (`PATCH .../members/{member_id}`) | Se revoca el alcance del propio miembro y el de los viewers de sus shares `active` | `membership_shortened` |
+| Alargar cualquiera de los dos, o quitarlo (`null`) | No revoca nada | — |
+
+- Si en la misma transaccion la membresia ademas termina (`ended_at` pasa a tener
+  valor), gana el fin de membresia (`membership_ended`) y no se encola
+  `membership_shortened` duplicado.
+- Igual que en la depuracion, la escritura en Valkey ocurre solo despues del commit.
 
 ## Members
 

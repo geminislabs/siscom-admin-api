@@ -50,6 +50,7 @@ from app.services.team_service import (
     TeamService,
     can_delete_team,
     can_manage_team,
+    can_suspend_team,
     get_user_permissions,
 )
 from app.services.team_share_service import (
@@ -296,7 +297,7 @@ def update_team(
             detail="No tienes permisos para actualizar este team",
         )
 
-    team = TeamService.update_team(db, team, payload)
+    team = TeamService.update_team(db, team, payload, actor_id=current_user.id)
     _publish_team_event(kafka_producer, "TEAM_UPDATED", team, current_user.id)
 
     return DataResponse(data=_build_team_out(team))
@@ -309,11 +310,24 @@ def suspend_team(
     current_user: User = Depends(get_current_user_full),
     kafka_producer: TeamRulesKafkaProducer = Depends(get_team_rules_kafka_producer),
 ):
-    """Suspende un team. Requiere OWNER o ADMIN."""
-    team = TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
+    """Suspende un team. Solo OWNER (NEXUS-S3-05b2): ADMIN recibe 403.
 
-    team = TeamService.suspend_team(db, team)
+    En la misma transacción termina las membresías que no son OWNER y revoca
+    todos los shares y las invitaciones pendientes (`purge_team`). La marca se
+    comprueba antes que el rol: un usuario de otra marca recibe el mismo 403
+    de siempre (no miembro o `TENANT_MISMATCH`) y el team no cambia.
+    """
+    team = TeamService.get_team_or_404(db, team_id)
+    member = TeamService.require_role_in_tenant(
+        db, team_id, current_user, ADMIN_OR_OWNER_ROLES
+    )
+    if not can_suspend_team(TeamRole(member.role)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Solo el OWNER puede suspender el team",
+        )
+
+    team = TeamService.suspend_team(db, team, actor_id=current_user.id)
     _publish_team_event(kafka_producer, "TEAM_SUSPENDED", team, current_user.id)
 
     return DataResponse(data=TeamStatusOut(id=team.id, status=TeamStatus(team.status)))
@@ -327,12 +341,17 @@ def activate_team(
     current_user: User = Depends(get_current_user_full),
     kafka_producer: TeamRulesKafkaProducer = Depends(get_team_rules_kafka_producer),
 ):
-    """Reactiva un team suspendido o expirado. Requiere OWNER o ADMIN."""
+    """Reactiva un team suspendido o expirado. Requiere OWNER o ADMIN.
+
+    Si el team no está ACTIVE (suspendido o vencido), antes de revivirlo se
+    depura (`purge_team`): revive solo con sus OWNER, sin shares vivos ni
+    invitaciones pendientes. Activar un team ACTIVE y vigente no depura nada.
+    """
     team = TeamService.get_team_or_404(db, team_id)
     TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
 
     new_expires = payload.expires_at if payload else None
-    team = TeamService.activate_team(db, team, new_expires)
+    team = TeamService.activate_team(db, team, new_expires, actor_id=current_user.id)
     _publish_team_event(kafka_producer, "TEAM_ACTIVATED", team, current_user.id)
 
     return DataResponse(data=TeamStatusOut(id=team.id, status=TeamStatus(team.status)))
@@ -349,7 +368,7 @@ def expire_team(
     team = TeamService.get_team_or_404(db, team_id)
     TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
 
-    team = TeamService.expire_team(db, team)
+    team = TeamService.expire_team(db, team, actor_id=current_user.id)
     _publish_team_event(kafka_producer, "TEAM_EXPIRED", team, current_user.id)
 
     return DataResponse(data=TeamStatusOut(id=team.id, status=TeamStatus(team.status)))
@@ -373,8 +392,10 @@ def delete_team(
         )
     TeamService.require_same_account(db, team, current_user)
 
+    TeamService.delete_team(db, team, actor_id=current_user.id)
+    # Tras el commit, como suspend/activate/expire: si el commit falla no se
+    # anuncia un borrado que no ocurrió.
     _publish_team_event(kafka_producer, "TEAM_DELETED", team, current_user.id)
-    TeamService.delete_team(db, team)
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
