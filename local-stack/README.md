@@ -85,6 +85,62 @@ HTTP 401
 HTTP 200
 ```
 
+## e2e-pause
+
+`stack.sh e2e-pause` es el guion E2E del corte de un share (NEXUS-S3-05c). Demuestra
+contra el stack levantado, sin un Valkey falso, que si A pausa el share de su unidad
+el viewer B queda cortado en 10 s o menos, aunque Valkey haya estado caído durante la
+pausa. Cada paso se imprime con su marca de tiempo (ISO-8601 UTC con milisegundos).
+
+```bash
+./local-stack/stack.sh e2e-pause --help        # explica los tres casos (sale con 0)
+./local-stack/stack.sh e2e-pause               # caso 1: corte por pausa
+./local-stack/stack.sh e2e-pause extension     # caso 2: extender no corta
+./local-stack/stack.sh e2e-pause valkey-caido  # caso 3: Valkey caído durante la pausa
+./local-stack/stack.sh e2e-pause todos         # los tres, en ese orden
+```
+
+1. **Corte por pausa** (sin argumento). A comparte, B obtiene 200 en
+   `/communications/latest` y abre el WebSocket con `e2e/ws_watch.py` (`websockets`).
+   Después A pausa. En 10 s o menos B debe recibir 401 y el cierre 1008.
+2. **`extension`**. A extiende `expires_at` y B sigue recibiendo 200 durante al menos
+   12 s, también con el token emitido antes de extender. El WebSocket no se corta, y
+   al final B lo cierra con 1000.
+3. **`valkey-caido`**. `docker stop teams-local-valkey`, A pausa (2xx) y la fila queda
+   pendiente en `revocation_outbox`. Luego `docker start teams-local-valkey`. La
+   siguiente emisión de B vacía el outbox, escribe `dt:scope:<ref>:revoked` y el scope
+   nuevo no incluye la unidad. Solo se para y arranca `teams-local-valkey`, y el guion
+   comprueba con `docker ps` que ningún otro contenedor cambió.
+
+Toda la ejecución corre bajo un techo de `perl alarm` (`TEAMS_E2E_TIMEOUT`, 180 s por
+defecto). Si se agota, el guion sale con **142**. Los demás códigos son 0 si pasa, 1 si
+falla una aserción y 2 si el uso es incorrecto. La salida queda también en
+`local-stack/e2e-evidence/e2e-pause-<ts>.log`, que git ignora, con los tokens
+recortados. Ejecutarlo contra el stack y pegar la evidencia es NEXUS-S3-05c-b.
+
+Salida esperada del caso 1 (las horas, los ids y los deltas varían):
+
+```text
+[2026-12-13T18:00:00.000Z] preparación: login de A (a@teams.example.com)
+[2026-12-13T18:00:00.250Z] preparación: login de B (b@teams.example.com)
+…
+[2026-12-13T18:00:01.100Z] paso 1: A comparte la unidad <unit_id> (expires_at …)
+[2026-12-13T18:00:01.300Z] paso 2: B obtiene HTTP 200 en /devices/<device_ref>/communications/latest
+[2026-12-13T18:00:01.700Z] paso 3: B abrió el WS (subprotocolo siscom.data-token.v1)
+[2026-12-13T18:00:02.000Z] paso 4: A pausa el share <share_id>
+[2026-12-13T18:00:02.100Z] PATCH respondió 200 (status paused)
+[2026-12-13T18:00:06.900Z] paso 5: B recibe HTTP 401 en communications/latest
+[2026-12-13T18:00:07.050Z] paso 5: el WS de B se cerró con código 1008 (…)
+[2026-12-13T18:00:07.055Z] ✅ delta(pausa → 401) = 4900 ms ≤ 10000 ms
+[2026-12-13T18:00:07.055Z] ✅ delta(pausa → cierre 1008) = 5050 ms ≤ 10000 ms
+[2026-12-13T18:00:07.060Z] ✅ e2e-pause corte: pasa
+```
+
+Los casos `extension` y `valkey-caido` terminan con `✅ e2e-pause extension: pasa` y
+`✅ e2e-pause valkey-caido: pasa`. El caso con Valkey caído imprime antes las
+comprobaciones de `revocation_outbox` sin filas de B, `EXISTS dt:scope:<ref>:revoked = 1`
+y `docker ps` sin otros contenedores cambiados.
+
 ## Notas y limitaciones conocidas
 
 - **Snapshot.** `initdb` informa de `6 errores no benignos`, todos en
@@ -108,3 +164,10 @@ HTTP 200
 directorio: ids deterministas, siembra idempotente (solo `INSERT … ON CONFLICT`),
 escenario A/B/C/D, puertos solo en loopback, `DATA_TOKEN_ENFORCED=true`, mismo
 `kid` en emisor y verificador, y que `migrate.sh` estampe una revisión que existe.
+
+`tests/test_local_stack_e2e_pause.py` corre `bash -n` sobre `stack.sh` (y
+`shellcheck` si está instalado), comprueba que `e2e-pause --help` sale con 0 y
+menciona los tres casos, 401, 1008 y 142, y que el guion no nombra la VPN ni
+dominios de producción. Además prueba `e2e/ws_watch.py` contra un servidor
+`websockets.serve` en 127.0.0.1: si el servidor cierra con 1008, el vigía sale
+con 0; si cierra con 1000, sale con 1.

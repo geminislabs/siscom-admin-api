@@ -67,3 +67,6 @@ Thumbs.db
 # Uncomment if you don't want to track migrations
 # app/db/migrations/versions/*.py
 
+
+# Evidencia de stack.sh e2e-pause (NEXUS-S3-05c-a)
+local-stack/e2e-evidence/
