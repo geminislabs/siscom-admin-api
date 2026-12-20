@@ -92,6 +92,20 @@ def issue_for_subject(
     jti = uuid4()
     scope_ref = uuid4()
     ttl_seconds = int((expires_at - moment).total_seconds())
+
+    # El ref se apunta en Postgres (051) antes de materializarlo en Valkey:
+    # si Valkey se reinicia y pierde `dt:owner`, el vaciado del outbox aún
+    # sabe qué refs marcar como `:revoked`. Solo escribe en la base; la
+    # revocación en Valkey sigue siendo cosa de `vaciar_pendientes`.
+    from app.services.revocation_outbox import registrar_scope_ref
+
+    registrar_scope_ref(
+        viewer_user_id=subject_id,
+        scope_ref=scope_ref,
+        expires_at=expires_at
+        + timedelta(seconds=settings.VALKEY_SCOPE_TTL_MARGIN_SECONDS),
+        bind=db.get_bind(),
+    )
     store.write_scope(
         scope_ref,
         subject_id=subject_id,

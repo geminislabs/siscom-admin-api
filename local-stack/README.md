@@ -102,7 +102,8 @@ pausa. Cada paso se imprime con su marca de tiempo (ISO-8601 UTC con milisegundo
 
 1. **Corte por pausa** (sin argumento). A comparte, B obtiene 200 en
    `/communications/latest` y abre el WebSocket con `e2e/ws_watch.py` (`websockets`).
-   Después A pausa. En 10 s o menos B debe recibir 401 y el cierre 1008.
+   Después A pausa. En 10 s o menos B debe recibir 401 y el cierre 1008. Una aserción
+   aparte exige además que el cierre 1008 llegue en 7 s o menos (criterio 3 de 05d).
 2. **`extension`**. A extiende `expires_at` y B sigue recibiendo 200 durante al menos
    12 s, también con el token emitido antes de extender. El WebSocket no se corta, y
    al final B lo cierra con 1000.
@@ -133,6 +134,7 @@ Salida esperada del caso 1 (las horas, los ids y los deltas varían):
 [2026-12-13T18:00:07.050Z] paso 5: el WS de B se cerró con código 1008 (…)
 [2026-12-13T18:00:07.055Z] ✅ delta(pausa → 401) = 4900 ms ≤ 10000 ms
 [2026-12-13T18:00:07.055Z] ✅ delta(pausa → cierre 1008) = 5050 ms ≤ 10000 ms
+[2026-12-13T18:00:07.055Z] ✅ delta(pausa → cierre 1008) = 5050 ms ≤ 7000 ms
 [2026-12-13T18:00:07.060Z] ✅ e2e-pause corte: pasa
 ```
 
@@ -167,7 +169,7 @@ escenario A/B/C/D, puertos solo en loopback, `DATA_TOKEN_ENFORCED=true`, mismo
 
 `tests/test_local_stack_e2e_pause.py` corre `bash -n` sobre `stack.sh` (y
 `shellcheck` si está instalado), comprueba que `e2e-pause --help` sale con 0 y
-menciona los tres casos, 401, 1008 y 142, y que el guion no nombra la VPN ni
+menciona los tres casos, 401, 1008, 142 y el límite de 7 s del cierre, y que el guion no nombra la VPN ni
 dominios de producción. Además prueba `e2e/ws_watch.py` contra un servidor
 `websockets.serve` en 127.0.0.1: si el servidor cierra con 1008, el vigía sale
 con 0; si cierra con 1000, sale con 1.

@@ -750,6 +750,7 @@ def _try_issue_data_token(db, user, issuer, store) -> Optional[DataTokenResponse
         DataTokenKeyNotConfigured,
         ScopeStoreUnavailable,
         RevocationIndexNotConfigured,
+        SQLAlchemyError,
     ) as exc:
         logger.warning(
             "auth.login.data_token_skipped",
@@ -1953,6 +1954,7 @@ def issue_data_token(
         DataTokenKeyNotConfigured,
         ScopeStoreUnavailable,
         RevocationIndexNotConfigured,
+        SQLAlchemyError,
     ) as exc:
         logger.error(
             "auth.data_token.unavailable",

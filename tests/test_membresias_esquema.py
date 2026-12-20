@@ -10,6 +10,7 @@ aborta con historial o duplicados sin borrar filas.
 import os
 import subprocess
 import sys
+from importlib import import_module
 from uuid import UUID, uuid4
 
 import pytest
@@ -25,6 +26,8 @@ from tests import esquema_desechable as desechable
 BASE = "siscom_test_membresias_esquema"
 REVISION = "049_membresias_terminadas"
 REVISION_ANTERIOR = "050_revocation_outbox"
+# La 051 (data_token_scope_refs) cuelga de la 049 y es hoy la cabeza.
+CABEZA = "051_data_token_scope_refs"
 MOTIVOS = ("removed", "left", "membership_expired", "team_purged", "user_removed")
 
 
@@ -118,11 +121,13 @@ def _fk_unit_regla(c) -> str | None:
             """)).scalar()
 
 
-def test_la_049_cuelga_de_la_050_y_es_la_cabeza(engine):
+def test_la_049_cuelga_de_la_050_y_la_051_de_ella(engine):
     with engine.connect() as c:
         assert c.execute(text("SELECT version_num FROM alembic_version")).scalar() == (
-            REVISION
+            CABEZA
         )
+    migracion = import_module("app.db.migrations.versions.051_data_token_scope_refs")
+    assert migracion.down_revision == REVISION
 
 
 def test_columnas_checks_indice_y_fk(engine):
@@ -284,7 +289,7 @@ def test_downgrade_aborta_con_historial_y_no_borra_filas(engine):
         with engine.connect() as c:
             assert c.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar() == (REVISION)
+            ).scalar() == (CABEZA)
             filas = c.execute(
                 text("SELECT count(*) FROM team.members WHERE team_id = :t"),
                 {"t": str(d["team"])},

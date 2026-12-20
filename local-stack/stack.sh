@@ -166,6 +166,8 @@ Casos:
                      4. A pausa el share.
                      5. En ≤10 s B recibe 401 en /communications/latest y el
                         WebSocket se cierra con código 1008.
+                     6. Además, el cierre 1008 llega en ≤7 s (7000 ms) tras
+                        la pausa (criterio 3 de 05d; aserción aparte).
   extension        Extensión sin corte:
                      1. A comparte (o reanuda) con un expires_at corto.
                      2. B obtiene 200 en /communications/latest.
@@ -438,6 +440,9 @@ e2e_setup() {
 # ── Caso 1: corte por pausa (NEXUS-S3-05c-a T6) ─────────────────────────────
 # Límite del DoD: pausa → 401 y pausa → cierre 1008, cada uno en ≤10 s.
 E2E_CORTE_LIMITE_MS=10000
+# Criterio 3 de 05d: el WS se cierra con 1008 en ≤7 s tras la revocación. Es una
+# aserción aparte; la de 10 s para el 401 y el cierre se mantiene.
+E2E_WS_LIMITE_MS=7000
 # Cuánto se observa tras la pausa antes de rendirse. Es mayor que el límite
 # para que, si el corte llega tarde, la evidencia muestre en cuánto llegó.
 E2E_CORTE_VENTANA_S="${TEAMS_E2E_CORTE_VENTANA_S:-15}"
@@ -470,14 +475,14 @@ e2e_data_token() {
   [ -n "$E2E_DT" ] || { e2e_falla "POST /auth/data-token sin token"; return 1; }
 }
 
-# e2e_asegura_corte ETIQUETA DESDE_MS HASTA_MS: imprime el delta y falla si
-# supera E2E_CORTE_LIMITE_MS.
+# e2e_asegura_corte ETIQUETA DESDE_MS HASTA_MS [LIMITE_MS]: imprime el delta y
+# falla si supera LIMITE_MS (E2E_CORTE_LIMITE_MS por defecto).
 e2e_asegura_corte() {
-  local delta=$(($3 - $2))
-  if [ "$delta" -le "$E2E_CORTE_LIMITE_MS" ]; then
-    e2e_paso "✅ delta(pausa → $1) = ${delta} ms ≤ ${E2E_CORTE_LIMITE_MS} ms"
+  local delta=$(($3 - $2)) limite=${4:-$E2E_CORTE_LIMITE_MS}
+  if [ "$delta" -le "$limite" ]; then
+    e2e_paso "✅ delta(pausa → $1) = ${delta} ms ≤ ${limite} ms"
   else
-    e2e_falla "delta(pausa → $1) = ${delta} ms > ${E2E_CORTE_LIMITE_MS} ms"
+    e2e_falla "delta(pausa → $1) = ${delta} ms > ${limite} ms"
   fi
 }
 
@@ -604,9 +609,11 @@ e2e_case_pause() {
   wait "$ws_pid" || { e2e_falla "ws_watch salió con $? pese al cierre 1008"; rc=1; }
   rm -f "$ws_log"
 
-  # Aserciones: las dos se evalúan e imprimen siempre.
+  # Aserciones: las tres se evalúan e imprimen siempre. La última es el
+  # criterio 3 de 05d (cierre 1008 en ≤7 s).
   e2e_asegura_corte "401" "$t_pausa" "$t401" || rc=1
   e2e_asegura_corte "cierre 1008" "$t_pausa" "$t1008" || rc=1
+  e2e_asegura_corte "cierre 1008" "$t_pausa" "$t1008" "$E2E_WS_LIMITE_MS" || rc=1
   return "$rc"
 }
 

@@ -934,6 +934,9 @@ def test_e2e_case_pause_pasa_con_401_y_1008_dentro_de_10_s(tmp_path):
     assert re.search(
         _TS_MS + r" ✅ delta\(pausa → cierre 1008\) = \d+ ms ≤ 10000 ms", r.stdout
     ), r.stdout
+    assert re.search(
+        _TS_MS + r" ✅ delta\(pausa → cierre 1008\) = \d+ ms ≤ 7000 ms", r.stdout
+    ), r.stdout
     # Orden de los pasos en la salida.
     pos = [r.stdout.index(f"paso {n}:") for n in range(1, 6)]
     assert pos == sorted(pos)
@@ -1041,10 +1044,26 @@ def test_e2e_asegura_corte_limite_de_10_s(hasta, rc, texto):
     assert texto in (r.stdout + r.stderr)
 
 
+@pytest.mark.parametrize(
+    "hasta,rc,texto",
+    [
+        (7000, 0, "✅ delta(pausa → cierre 1008) = 7000 ms ≤ 7000 ms"),
+        (7001, 1, "delta(pausa → cierre 1008) = 7001 ms > 7000 ms"),
+    ],
+)
+def test_e2e_asegura_corte_limite_de_7_s_para_el_ws(hasta, rc, texto):
+    r = _bash_source(
+        f'e2e_asegura_corte "cierre 1008" 1000 {1000 + hasta} "$E2E_WS_LIMITE_MS"'
+    )
+    assert r.returncode == rc, r.stderr
+    assert texto in (r.stdout + r.stderr)
+
+
 def test_e2e_pause_sin_argumento_corre_el_caso_corte():
     texto = (STACK / "stack.sh").read_text()
     assert re.search(r"corte\)\s*e2e_corre_caso corte e2e_case_pause\b", texto)
     assert "E2E_CORTE_LIMITE_MS=10000" in texto
+    assert "E2E_WS_LIMITE_MS=7000" in texto
 
 
 # ── Caso 2: extensión sin corte, e2e_case_extension (NEXUS-S3-05c-a T7) ──────
@@ -1120,13 +1139,23 @@ if os.environ.get("FAKE_WS_MODO") == "rejected":
     ev("rejected", status=403); sys.exit(1)
 ev("open", subprotocol="siscom.data-token.v1")
 t0 = time.time()
-# El falso cierra antes que el real: FAKE_CLOSE_AFTER acorta --close-after.
-close_after = float(os.environ.get("FAKE_CLOSE_AFTER") or a[a.index("--close-after") + 1])
+# El falso cierra antes que el real: FAKE_CLOSE_AFTER cuenta desde la extensión
+# (el PATCH escribe FAKE_EXT), igual que la ventana del guion, para que la carga
+# de la máquina entre abrir y extender no se coma el margen. Tope: --close-after
+# real desde la apertura.
+close_after = float(a[a.index("--close-after") + 1])
+tras_ext = os.environ.get("FAKE_CLOSE_AFTER")
 cierra = os.environ.get("FAKE_WS_CIERRA_S")
 ext = os.environ["FAKE_EXT"]
+def desde_ext():
+    try: return time.time() - float(open(ext).read())
+    except (OSError, ValueError): return None
 while time.time() - t0 < close_after:
-    if cierra and os.path.exists(ext) and time.time() - float(open(ext).read()) >= float(cierra):
+    d = desde_ext()
+    if cierra and d is not None and d >= float(cierra):
         ev("close", code=1008, reason="Data token revoked"); sys.exit(1)
+    if tras_ext and d is not None and d >= float(tras_ext):
+        break
     time.sleep(0.05)
 ev("client_close", code=1000, echo=1000)
 sys.exit(0)

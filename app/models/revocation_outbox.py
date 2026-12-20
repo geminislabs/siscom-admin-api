@@ -59,3 +59,37 @@ class RevocationOutbox(SQLModel, table=True):
         default=None,
         sa_column=Column(Text, nullable=True),
     )
+
+
+class DataTokenScopeRef(SQLModel, table=True):
+    """Un data token de sesión emitido (migración 051, NEXUS-S3-05c-b).
+
+    Lo escribe la emisión en Postgres antes de materializar el alcance en
+    Valkey; lo lee `vaciar_pendientes` para resolver las filas del outbox con
+    `scope_ref` NULL aunque `dt:owner` se haya perdido (Valkey reiniciado).
+
+    Espejo de `app/db/migrations/versions/051_data_token_scope_refs.py`.
+    """
+
+    __tablename__ = "data_token_scope_refs"
+    __table_args__ = (
+        Index("ix_data_token_scope_refs_viewer_user_id", "viewer_user_id"),
+    )
+
+    scope_ref: UUID = Field(
+        sa_column=Column(PGUUID(as_uuid=True), primary_key=True),
+    )
+    viewer_user_id: UUID = Field(
+        sa_column=Column(PGUUID(as_uuid=True), nullable=False),
+    )
+    expires_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    created_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(
+            DateTime(timezone=False),
+            nullable=False,
+            server_default=text("now()"),
+        ),
+    )

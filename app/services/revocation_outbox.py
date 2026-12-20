@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Iterable, Literal, Optional
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, insert, select, update
 
-from app.models.revocation_outbox import RevocationOutbox
+from app.models.revocation_outbox import DataTokenScopeRef, RevocationOutbox
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ MOTIVOS: tuple[str, ...] = (
 LAST_ERROR_MAX = 200
 
 _tabla = RevocationOutbox.__table__
+_refs = DataTokenScopeRef.__table__
 
 
 @dataclass(frozen=True)
@@ -61,7 +63,7 @@ def _error_seguro(exc: BaseException) -> str:
     return type(exc).__name__[:LAST_ERROR_MAX]
 
 
-def _aplicar_fila(store: Any, fila: Any) -> None:
+def _aplicar_fila(store: Any, fila: Any, refs_en_base: Iterable[UUID] = ()) -> None:
     """Escribe en Valkey la revocación de una fila del outbox.
 
     Única escritura de revocaciones de shares en Valkey (inv-3f617d0b); solo
@@ -70,6 +72,10 @@ def _aplicar_fila(store: Any, fila: Any) -> None:
     - `scope_ref` NULL: todos los alcances SESSION del viewer, con
       `revoke_all_for_subject(viewer, SESSION, mark_revoked=reason)`: borra sus
       hashes y deja `:revoked` con `revoked_marker_ttl()` en la misma pipeline.
+      Además, cada ref de `refs_en_base` (los que la emisión dejó en
+      `data_token_scope_refs`, migración 051) que no estuviera en `dt:owner`
+      recibe la misma marca con `revoke_scope`: si Valkey se reinició, el
+      índice está vacío y solo Postgres recuerda qué tokens había.
     - `scope_ref` concreto: solo ese ref, con la misma marca.
 
     Idempotente: aplicar dos veces la misma fila deja Valkey igual. Propaga
@@ -78,11 +84,75 @@ def _aplicar_fila(store: Any, fila: Any) -> None:
     from app.services.scope_store import ScopePurpose
 
     if fila.scope_ref is None:
-        store.revoke_all_for_subject(
+        del_indice = store.revoke_all_for_subject(
             fila.viewer_user_id, ScopePurpose.SESSION, mark_revoked=fila.reason
         )
+        ya = set(del_indice or ())
+        for ref in refs_en_base:
+            if ref not in ya:
+                store.revoke_scope(ref, mark_revoked=fila.reason)
     else:
         store.revoke_scope(fila.scope_ref, mark_revoked=fila.reason)
+
+
+def _refs_vivos_en_base(conn: Any, viewers: set[UUID]) -> dict[UUID, list[UUID]]:
+    """`viewer → [scope_ref]` de sus data tokens aún no caducados según
+    `data_token_scope_refs`. Solo lectura de Postgres."""
+    if not viewers:
+        return {}
+    filas = conn.execute(
+        select(_refs.c.viewer_user_id, _refs.c.scope_ref)
+        .where(_refs.c.viewer_user_id.in_(viewers))
+        .where(_refs.c.expires_at > func.now())
+        .order_by(_refs.c.created_at, _refs.c.scope_ref)
+    ).all()
+    por_viewer: dict[UUID, list[UUID]] = {}
+    for f in filas:
+        por_viewer.setdefault(f.viewer_user_id, []).append(f.scope_ref)
+    return por_viewer
+
+
+def registrar_scope_ref(
+    *,
+    viewer_user_id: UUID,
+    scope_ref: UUID,
+    expires_at: datetime,
+    bind: Any = None,
+) -> None:
+    """Apunta en Postgres un data token de sesión recién emitido (051).
+
+    Solo escribe en la base, nunca en Valkey: la marca `:revoked` la sigue
+    escribiendo únicamente `vaciar_pendientes` (inv-3f617d0b). Va en su propia
+    conexión y transacción, confirmada **antes** de materializar el alcance:
+    un ref apuntado sin alcance es basura inocua; un alcance sin ref apuntado
+    es un token que un reinicio de Valkey dejaría sin marca. De paso purga las
+    filas caducadas del mismo viewer. Los errores de la base se propagan.
+    """
+    if bind is None:
+        from app.db.session import engine as bind
+
+    conn, trans, cerrar = _transaccion(bind)
+    try:
+        conn.execute(
+            delete(_refs)
+            .where(_refs.c.viewer_user_id == viewer_user_id)
+            .where(_refs.c.expires_at <= func.now())
+        )
+        conn.execute(
+            insert(_refs).values(
+                scope_ref=scope_ref,
+                viewer_user_id=viewer_user_id,
+                expires_at=expires_at,
+            )
+        )
+        trans.commit()
+    except Exception:
+        if trans.is_active:
+            trans.rollback()
+        raise
+    finally:
+        if cerrar:
+            conn.close()
 
 
 def _transaccion(bind: Any) -> tuple[Any, Any, bool]:
@@ -115,6 +185,12 @@ def vaciar_pendientes(
     las que fallan, incrementa `attempts` y guarda en `last_error` solo el tipo
     del error. Lo bloqueado por otro worker se salta: dos vaciados en paralelo
     no escriben dos veces la misma fila.
+
+    Las filas con `scope_ref` NULL se resuelven con `dt:owner` **y** con los
+    refs no caducados del viewer en `data_token_scope_refs` (051), leídos en
+    esta misma transacción: así la marca `:revoked` se escribe aunque Valkey
+    se haya reiniciado y perdido el índice. Los refs ya marcados se borran de
+    esa tabla junto con la fila aplicada.
 
     Si escribir en Valkey sale bien pero el commit de la base falla, la fila
     queda y se reaplica luego: la escritura es idempotente.
@@ -156,6 +232,10 @@ def vaciar_pendientes(
         aplicadas: list[UUID] = []
         fallidas: dict[UUID, str] = {}
         motivos = {fila.id: fila.reason for fila in filas}
+        refs_en_base = _refs_vivos_en_base(
+            conn, {f.viewer_user_id for f in filas if f.scope_ref is None}
+        )
+        refs_marcados: set[UUID] = set()
         if filas:
             try:
                 if store is None:
@@ -167,15 +247,24 @@ def vaciar_pendientes(
                 fallidas = {fila.id: error for fila in filas}
             else:
                 for fila in filas:
+                    de_base = (
+                        refs_en_base.get(fila.viewer_user_id, [])
+                        if fila.scope_ref is None
+                        else []
+                    )
                     try:
-                        _aplicar_fila(store, fila)
+                        _aplicar_fila(store, fila, de_base)
                     except Exception as exc:
                         fallidas[fila.id] = _error_seguro(exc)
                     else:
                         aplicadas.append(fila.id)
+                        refs_marcados.update(de_base)
 
         if aplicadas:
             conn.execute(delete(_tabla).where(_tabla.c.id.in_(aplicadas)))
+        if refs_marcados:
+            # Ya llevan `:revoked`: no hace falta volver a marcarlos.
+            conn.execute(delete(_refs).where(_refs.c.scope_ref.in_(refs_marcados)))
         for fila_id, error in fallidas.items():
             conn.execute(
                 update(_tabla)

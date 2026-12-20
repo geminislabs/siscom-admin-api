@@ -80,7 +80,7 @@ from app.models.plan import Plan
 from app.models.product import PlanProduct, Product
 
 # Outbox de revocaciones (migración 050)
-from app.models.revocation_outbox import RevocationOutbox
+from app.models.revocation_outbox import DataTokenScopeRef, RevocationOutbox
 
 # SIM Cards
 from app.models.sim_card import SimCard
@@ -206,5 +206,6 @@ __all__ = [
     "SimKoreProfile",
     "UnifiedSimProfile",
     # Outbox de revocaciones
+    "DataTokenScopeRef",
     "RevocationOutbox",
 ]

@@ -65,6 +65,8 @@ def test_e2e_pause_help_sale_con_0_y_menciona_casos_y_codigos():
         assert caso in ayuda, caso
     for codigo in ("401", "1008", "142"):
         assert codigo in ayuda, codigo
+    # Criterio 3 de 05d: el cierre 1008 en ≤7 s.
+    assert "≤7 s" in ayuda
 
 
 def _casos(caso: str, falla: str = "") -> subprocess.CompletedProcess:
