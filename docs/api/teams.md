@@ -435,6 +435,72 @@ falla 3, el POST responde `403 VEHICLE_SHARE_REQUIRES_ORG_OWNER`. Una unidad est
 `GET /shareable-units` si y solo si pasa las tres comprobaciones y no tiene ya un
 share vivo en el team.
 
+### Referencias de la unidad compartida (NEXUS-S3-BLK-01)
+
+Toda respuesta que devuelve shares (`GET /shares`, `POST .../shares` y
+`PATCH /shares/{share_id}`) trae cuatro campos más, para que quien recibe el share
+pueda ubicar la unidad en el mapa. Son opcionales y valen `null` por defecto
+(decisión DEC-5EEBDF):
+
+| Campo | Tipo | Fuente |
+| ----- | ---- | ------ |
+| `unit_ref` | uuid \| null | `units.unit_ref` de la unidad del share |
+| `device_ref` | uuid \| null | `devices.device_ref` del GPS asignado **hoy** a la unidad (`unit_devices.unassigned_at IS NULL`; si hay varios, el de `assigned_at` más reciente). `null` si la unidad no tiene GPS asignado |
+| `unit_name` | string \| null | nombre de la unidad |
+| `plate` | string \| null | placa del `vehicle_profile`, la misma fuente que [`GET /shareable-units`](#get-apiv1teamsteam_idshareable-units) |
+
+**Regla única de quién los ve.** Se calculan para el usuario que hace la petición,
+con una sola evaluación por petición, y se llenan para un share solo si se cumplen
+**todas**:
+
+1. el share es `source_type: vehicle` e `is_effective: true`;
+2. la unidad está en el alcance del usuario calculado con la **misma** función que
+   alimenta su data token (`accessible_refs` / `shared_unit_windows` de
+   `app/services/access_control.py`, como en
+   [unidades compartidas en el data token](#unidades-compartidas-en-el-data-token-nexus-s3-04));
+3. para `device_ref`, además, el GPS tiene que estar entre los devices de ese
+   alcance. Si no lo está, `device_ref` va `null` aunque los otros tres se llenen.
+
+Invariante: lo que devuelve el endpoint ⊆ lo que concede el data token del mismo
+usuario en el mismo instante. El endpoint no da acceso a nada nuevo: solo dice cuál
+de las referencias que el usuario ya puede usar corresponde a cada share. Las
+condiciones de vigencia, membresía, marca, owner y `deleted_at` viven solo en ese
+alcance; el endpoint no las repite, así que si cambia la regla del token, la
+respuesta cambia con ella.
+
+Consecuencias:
+
+- Los shares `paused`, `revoked` o vencidos (`is_effective: false`) se siguen
+  listando con su estado y vigencia, pero con los cuatro campos en `null`. Un
+  `PATCH` que pausa o revoca responde con los cuatro en `null`.
+- También van en `null` cuando la unidad sale del alcance aunque el share siga
+  `active`: unidad borrada (`deleted_at`), quien comparte deja de ser `owner`, team
+  suspendido o vencido. Quien comparte tampoco los recibe por su propio share si
+  ya no tiene la unidad en su alcance.
+- Si el GPS se reasigna a otra unidad, la siguiente petición trae el `device_ref`
+  nuevo o `null`.
+- Si la membresía del viewer terminó o venció, o el viewer es de otra marca, no
+  recibe nada: la guardia de membresía responde `403` antes de calcular los campos.
+  Y en su propio team, un usuario de otra marca nunca recibe referencias ajenas.
+- **Nunca** se exponen el `device_id` (IMEI), `organization_id` ni `account_id`.
+  `unit_ref` y `device_ref` son UUID opacos y estables: solo sirven junto con un
+  data token que los conceda, así que conocerlos no da acceso a nada.
+- El cálculo es solo lectura: no hace commit ni escribe en Kafka o Valkey.
+
+Formato de token: no se agrega ninguno. La API REST sigue autenticada con Cognito y
+el data token sigue siendo un `scope_ref` opaco con el alcance en Valkey, que permite
+revocar al instante. Se descartaron JWT y PASETO con el alcance dentro (no se pueden
+revocar antes de que venzan) y Biscuit (su verificación offline rompe la revocación
+inmediata y añade una dependencia).
+
+**Nota para clientes (iOS / Android).** El digest con que la app sondea los shares
+debe incluir `device_ref`. Si cambia (GPS reasignado) o pasa a `null`, la app pide un
+data token nuevo y quita la unidad del mapa. Los campos son opcionales: un cliente
+viejo los ignora.
+
+> Deuda conocida (fuera de esta historia): `unit_id` interno ya se expone a todos los
+> miembros del team.
+
 ### GET /api/v1/teams/{team_id}/shareable-units
 
 Unidades que el usuario autenticado puede compartir **hoy** en este team. El selector
@@ -507,11 +573,34 @@ respuesta no cambia; no hay un campo con el motivo.
       "membership_expires_at": "2026-12-01T00:00:00Z",
       "effective_expires_at": "2026-12-01T00:00:00Z",
       "remaining_seconds": 1296000,
-      "is_effective": true
+      "is_effective": true,
+      "unit_ref": "uuid",
+      "device_ref": "uuid",
+      "unit_name": "Camión 01",
+      "plate": "ABC-123-D"
+    },
+    {
+      "id": "uuid",
+      "source_type": "vehicle",
+      "status": "paused",
+      "expires_at": null,
+      "membership_expires_at": null,
+      "effective_expires_at": null,
+      "remaining_seconds": null,
+      "is_effective": false,
+      "unit_ref": null,
+      "device_ref": null,
+      "unit_name": null,
+      "plate": null
     }
   ]
 }
 ```
+
+El segundo share está pausado: se lista con su estado y vigencia, pero sin
+[referencias de la unidad](#referencias-de-la-unidad-compartida-nexus-s3-blk-01).
+Ejemplos abreviados: la respuesta trae además `team_id`, `member_id`, `user_id`,
+`unit_id`, `created_at` y `updated_at`.
 
 ### POST /api/v1/teams/{team_id}/members/{member_id}/shares
 
@@ -527,6 +616,31 @@ Solo el propio miembro (`403 SHARE_REQUIRES_SELF`), con membresía vigente
   asignada no basta. Toda unidad que lista `GET /shareable-units` da `201` aquí.
 - Un mismo vehículo (o un `none`) no revocado solo una vez por miembro (`409
   SHARE_ALREADY_EXISTS`).
+
+Respuesta `201` (`DataResponse`): el share creado. Los cuatro campos de
+[referencias de la unidad](#referencias-de-la-unidad-compartida-nexus-s3-blk-01) se
+calculan después de confirmar el share y para quien lo crea; si la unidad está en su
+alcance, vienen llenos:
+
+```json
+{
+  "data": {
+    "id": "uuid",
+    "source_type": "vehicle",
+    "unit_id": "uuid",
+    "status": "active",
+    "expires_at": "2027-01-01T00:00:00Z",
+    "membership_expires_at": null,
+    "effective_expires_at": "2027-01-01T00:00:00Z",
+    "remaining_seconds": 518400,
+    "is_effective": true,
+    "unit_ref": "uuid",
+    "device_ref": "uuid",
+    "unit_name": "Camión 01",
+    "plate": "ABC-123-D"
+  }
+}
+```
 
 Errores de la unidad (`source_type: vehicle`):
 
@@ -547,6 +661,34 @@ Errores de la unidad (`source_type: vehicle`):
   (`403 SHARE_MODERATION_ONLY`).
 - Sobre un share `revoked`: `409 SHARE_REVOKED`. Para compartir otra unidad, revocar y
   crear uno nuevo.
+
+Respuesta `200` (`DataResponse`): el share actualizado, con las
+[referencias de la unidad](#referencias-de-la-unidad-compartida-nexus-s3-blk-01)
+calculadas para quien hace el `PATCH` después de confirmar el cambio. Si el `PATCH`
+pausa o revoca, el share deja de estar vigente y los cuatro campos vienen en `null`:
+
+```json
+{
+  "data": {
+    "id": "uuid",
+    "source_type": "vehicle",
+    "unit_id": "uuid",
+    "status": "paused",
+    "expires_at": "2027-01-01T00:00:00Z",
+    "membership_expires_at": null,
+    "effective_expires_at": "2027-01-01T00:00:00Z",
+    "remaining_seconds": 518400,
+    "is_effective": false,
+    "unit_ref": null,
+    "device_ref": null,
+    "unit_name": null,
+    "plate": null
+  }
+}
+```
+
+Al reactivarlo (`"status": "active"`), los cuatro campos vuelven a llenarse si la
+unidad está en el alcance de quien hace la petición.
 
 ## Visibility Rules
 

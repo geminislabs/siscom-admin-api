@@ -4,6 +4,7 @@ Endpoints para Teams y Members.
 Implementa §4 (Teams) y §5 (Members) de la spec.
 """
 
+from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID, uuid4
 
@@ -53,6 +54,7 @@ from app.services.team_service import (
     can_suspend_team,
     get_user_permissions,
 )
+from app.services.team_share_refs import ShareRefs, resolve_share_refs
 from app.services.team_share_service import (
     TeamShareService,
     effective_expires_at,
@@ -111,9 +113,24 @@ def _build_member_out(member: TeamMember, user: Optional[User] = None) -> TeamMe
     )
 
 
-def _build_share_out(team: Team, share: TeamShare, member: TeamMember) -> TeamShareOut:
-    # Un solo `now` para que `remaining_seconds` e `is_effective` no discrepen.
-    now = utcnow()
+def _request_now() -> tuple[datetime, datetime]:
+    """El instante único de la petición (NEXUS-S3-BLK-01): la forma aware para
+    `accessible_refs` (como al emitir el data token) y la naive equivalente para
+    `is_effective` y `remaining_seconds`."""
+    now_aware = datetime.now(timezone.utc)
+    return now_aware, now_aware.replace(tzinfo=None)
+
+
+def _build_share_out(
+    team: Team,
+    share: TeamShare,
+    member: TeamMember,
+    now: datetime,
+    refs: Optional[ShareRefs] = None,
+) -> TeamShareOut:
+    """`now` es el instante naive UTC de la petición, compartido por todos los
+    shares de la respuesta. `refs` sale de `resolve_share_refs`; sin él los
+    cuatro campos (`unit_ref`, `device_ref`, `unit_name`, `plate`) van en null."""
     vence = effective_expires_at(team, member, share)
     return TeamShareOut(
         id=share.id,
@@ -130,7 +147,26 @@ def _build_share_out(team: Team, share: TeamShare, member: TeamMember) -> TeamSh
         is_effective=is_effective(team, member, share, now),
         created_at=share.created_at,
         updated_at=share.updated_at,
+        unit_ref=refs.unit_ref if refs else None,
+        device_ref=refs.device_ref if refs else None,
+        unit_name=refs.unit_name if refs else None,
+        plate=refs.plate if refs else None,
     )
+
+
+def _shares_out(
+    db: Session,
+    current_user: User,
+    team: Team,
+    rows: list[tuple[TeamShare, TeamMember]],
+) -> list[TeamShareOut]:
+    """Una sola evaluación del alcance para toda la respuesta (DEC-5EEBDF).
+    Solo lectura: no hace commit, ni publica en Kafka, ni toca Valkey."""
+    now_aware, now_naive = _request_now()
+    refs = resolve_share_refs(
+        db, current_user, [(team, s, m) for s, m in rows], now_aware
+    )
+    return [_build_share_out(team, s, m, now_naive, refs.get(s.id)) for s, m in rows]
 
 
 def _share_event_payload(share: TeamShare) -> dict:
@@ -533,7 +569,7 @@ def list_shares(
     TeamService.require_same_account(db, team, current_user)
 
     rows = TeamShareService.list_shares(db, team_id, member_id, share_status)
-    return DataResponse(data=[_build_share_out(team, s, m) for s, m in rows])
+    return DataResponse(data=_shares_out(db, current_user, team, list(rows)))
 
 
 @router.get(
@@ -590,7 +626,8 @@ def create_share(
         current_user.id,
         _share_event_payload(share),
     )
-    return DataResponse(data=_build_share_out(team, share, member))
+    # Sobre el estado ya confirmado por el servicio; no añade commits.
+    return DataResponse(data=_shares_out(db, current_user, team, [(share, member)])[0])
 
 
 @router.patch("/{team_id}/shares/{share_id}", response_model=DataResponse[TeamShareOut])
@@ -620,7 +657,8 @@ def update_share(
         current_user.id,
         _share_event_payload(share),
     )
-    return DataResponse(data=_build_share_out(team, share, member))
+    # Sobre el estado ya confirmado por el servicio; no añade commits.
+    return DataResponse(data=_shares_out(db, current_user, team, [(share, member)])[0])
 
 
 @router.get("/{team_id}/me", response_model=DataResponse[MyPermissionsOut])

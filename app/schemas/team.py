@@ -424,7 +424,51 @@ class TeamShareOut(BaseModel):
     membresía y la del compartir (reloj de tres niveles); `remaining_seconds`
     es lo que le queda (`None` sin límite, `0` si ya venció) e `is_effective`
     dice si hoy el team recibe esta fuente.
+
+    Referencias de la unidad compartida (NEXUS-S3-BLK-01, DEC-5EEBDF):
+    `unit_ref`, `device_ref`, `unit_name` y `plate` son opcionales y `None`
+    por defecto. Se calculan para el usuario que hace la petición y solo se
+    llenan si se cumplen TODAS:
+
+    - `source_type` es `vehicle` e `is_effective` es `True`;
+    - la unidad está en el alcance del usuario calculado con la MISMA función
+      que alimenta su data token (`accessible_refs` de
+      `app/services/access_control.py`); `device_ref` además debe estar entre
+      los devices de ese alcance (si no, va `None` aunque los otros tres se
+      llenen).
+
+    Invariante: lo que devuelve la respuesta ⊆ lo que concede el data token del
+    mismo usuario en el mismo instante. Shares pausados, revocados o vencidos
+    se listan igual, con los cuatro campos en `None`. `device_ref` es el del
+    dispositivo asignado hoy a la unidad (`unit_devices.unassigned_at IS
+    NULL`, el más reciente). Nunca se expone el `device_id` (IMEI), ni
+    `organization_id` ni `account_id`.
     """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "id": "a1b2c3d4-e89b-12d3-a456-426614174000",
+                "team_id": "b2c3d4e5-e89b-12d3-a456-426614174000",
+                "member_id": "c3d4e5f6-e89b-12d3-a456-426614174000",
+                "user_id": "d4e5f6a7-e89b-12d3-a456-426614174000",
+                "source_type": "vehicle",
+                "unit_id": "def45678-e89b-12d3-a456-426614174000",
+                "status": "active",
+                "expires_at": None,
+                "membership_expires_at": None,
+                "effective_expires_at": None,
+                "remaining_seconds": None,
+                "is_effective": True,
+                "created_at": "2026-12-01T12:00:00",
+                "updated_at": "2026-12-01T12:00:00",
+                "unit_ref": "e5f6a7b8-e89b-12d3-a456-426614174000",
+                "device_ref": "f6a7b8c9-e89b-12d3-a456-426614174000",
+                "unit_name": "Camión 01",
+                "plate": "ABC-123-D",
+            }
+        }
+    )
 
     id: UUID
     team_id: UUID
@@ -440,6 +484,10 @@ class TeamShareOut(BaseModel):
     is_effective: bool
     created_at: datetime
     updated_at: datetime
+    unit_ref: Optional[UUID] = None
+    device_ref: Optional[UUID] = None
+    unit_name: Optional[str] = None
+    plate: Optional[str] = None
 
 
 class ShareableUnitOut(BaseModel):
