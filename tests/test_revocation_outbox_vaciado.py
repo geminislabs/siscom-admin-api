@@ -190,7 +190,17 @@ def test_motivos_definidos_en_el_servicio():
         "shortened",
         "membership_ended",
         "unit_right_lost",
+        "unit_device_changed",
     }
+
+
+def test_motivo_de_gps_reasignado_es_un_motivo_valido():
+    """NEXUS-S3-BLK-02: reasignar el GPS de una unidad compartida tiene motivo
+    propio, aceptado por el `Literal` y por `MOTIVOS` (la base no tiene CHECK)."""
+    from typing import get_args
+
+    assert "unit_device_changed" in revocation_outbox.MOTIVOS
+    assert set(get_args(revocation_outbox.Motivo)) == set(revocation_outbox.MOTIVOS)
 
 
 def test_motivo_de_derecho_perdido_es_un_motivo_valido():

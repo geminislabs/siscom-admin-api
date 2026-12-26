@@ -51,6 +51,16 @@ QUÉ ESTRECHA
   `reason='unit_right_lost'`. Los ids y el `(team_id, member_id, reason)`
   quedan en `session.info` y el `after_commit` los reclama igual que los demás
   shares. Ahí no se escribe en Valkey (inv-3f617d0b).
+- Una unidad compartida en Teams pierde un GPS (su `UnitDevice` abierto se
+  cierra, cambia de `unit_id` o se borra — NEXUS-S3-BLK-02) → los demás
+  miembros del team de cada share de vehículo `active` sobre esa unidad. El
+  share sigue `active`: quien comparte conserva el derecho y el viewer, al
+  pedir otro token, ve lo que la unidad tenga entonces. En `before_flush`
+  (`_anotar_shares`) se inserta en `revocation_outbox` una fila por viewer
+  (`viewers_del_share`, filtrado por `team_id`) con `scope_ref` NULL y
+  `reason='unit_device_changed'`, y el `after_commit` las reclama igual que
+  las de los demás shares. Es aparte de "quien veía esa unidad" (arriba), que
+  solo cubre concesiones y owners, no a los viewers de un team.
 
 "Quien veía la unidad" son sus concesiones en `user_units` más los owners
 activos de su organización (la de antes, si se movió).
@@ -109,6 +119,9 @@ _OUTBOX_MEMBRESIAS = "revocacion_outbox_membresias"
 _MOTIVO_MEMBRESIA_TERMINADA = "membership_ended"
 # Quien comparte pierde el derecho sobre la unidad (NEXUS-S3-05b3).
 _MOTIVO_DERECHO_PERDIDO = "unit_right_lost"
+# La unidad compartida pierde un GPS (NEXUS-S3-BLK-02): se revoca a los viewers
+# del share, que sigue `active`.
+_MOTIVO_GPS_CAMBIADO = "unit_device_changed"
 # `team_members.expires_at` se acorta con la membresía abierta: se revoca al
 # propio miembro y a los viewers de sus shares activos (NEXUS-S3-05b2, T7).
 _MOTIVO_MEMBRESIA_ACORTADA = "membership_shortened"
@@ -559,6 +572,86 @@ def _revocar_shares_sin_derecho(session: Session) -> list[tuple[UUID, UUID]]:
     return [perdidos[i] for i in sorted(perdidos, key=str)]
 
 
+def _previo_sin_cargar(obj: Any, atributo: str) -> tuple[bool, Any]:
+    """`_historia` sin disparar un SELECT: si el atributo no está cargado (y,
+    por tanto, no se asignó en este flush) devuelve `(False, _DESCONOCIDO)`."""
+    if atributo in inspect(obj).unloaded:
+        return False, _DESCONOCIDO
+    return _historia(obj, atributo)
+
+
+def _unidades_que_pierden_gps(session: Session) -> set[UUID]:
+    """Unidades que se quedan sin un GPS por este flush (NEXUS-S3-BLK-02), en
+    memoria y sin consultas:
+
+    - un `UnitDevice` dirty cuyo `unassigned_at` pasa de NULL (o desconocido)
+      a una fecha, o cuyo `unit_id` cambia → la unidad de antes
+      (`_clave_anterior`);
+    - un `UnitDevice` en `session.deleted` que estaba abierto (o no se sabe)
+      → su unidad. Borrar una asignación ya cerrada no quita nada.
+
+    Asignar un GPS (`session.new`) ensancha y no cuenta.
+    """
+    from app.models.unit_device import UnitDevice
+
+    estaba_abierto = (None, _DESCONOCIDO)
+    unidades: set[UUID] = set()
+    for obj in session.dirty:
+        if not isinstance(obj, UnitDevice):
+            continue
+        if not session.is_modified(obj, include_collections=False):
+            continue
+        cambio_fin, fin_antes = _previo_sin_cargar(obj, "unassigned_at")
+        cierra = (
+            cambio_fin and fin_antes in estaba_abierto and obj.unassigned_at is not None
+        )
+        if cierra or _previo_sin_cargar(obj, "unit_id")[0]:
+            unidades.add(_clave_anterior(obj, "unit_id"))
+    for obj in session.deleted:
+        if isinstance(obj, UnitDevice):
+            if _previo_sin_cargar(obj, "unassigned_at")[1] in estaba_abierto:
+                unidades.add(_clave_anterior(obj, "unit_id"))
+    unidades.discard(None)
+    return unidades
+
+
+def _shares_con_gps_cambiado(session: Session) -> list[tuple[UUID, UUID]]:
+    """`before_flush` (NEXUS-S3-BLK-02): `(team_id, member_id)` de los
+    `TeamShare` de vehículo `active` sobre las unidades que pierden un GPS en
+    este flush (`_unidades_que_pierden_gps`), ordenados.
+
+    Una sola lectura por `session.connection()` (estado de antes del flush) y
+    ninguna si no cambió ningún `UnitDevice`. No toca el `status` del share:
+    el sharer conserva el derecho sobre la unidad; solo cambia qué GPS se ve
+    a través de ella, así que basta con cortar los tokens de los viewers.
+    """
+    from sqlalchemy import select
+
+    from app.models.team import TeamShare
+
+    unidades = _unidades_que_pierden_gps(session)
+    if not unidades:
+        return []
+    shares = TeamShare.__table__
+    filas = session.connection().execute(
+        select(shares.c.team_id, shares.c.member_id)
+        .where(
+            shares.c.source_type == "vehicle",
+            shares.c.status == _SHARE_ACTIVO,
+            shares.c.unit_id.in_(sorted(unidades, key=str)),
+        )
+        .distinct()
+    )
+    return sorted(
+        {
+            (fila.team_id, fila.member_id)
+            for fila in filas
+            if fila.team_id is not None and fila.member_id is not None
+        },
+        key=lambda par: (str(par[0]), str(par[1])),
+    )
+
+
 def _shares_activos_del_team(conn: Any, team_id: UUID) -> list[UUID]:
     """`member_id` de los `TeamShare` con `status='active'` del team, leídos
     con la conexión de la propia transacción. Solo ese `team_id`: nunca otro
@@ -639,6 +732,12 @@ def _anotar_shares(session: Session, _flush_context: Any, _instances: Any) -> No
       marcan `revoked` por el ORM y se encolan con `reason='unit_right_lost'`
       (`_revocar_shares_sin_derecho`), salvo los que ya estrechan por su
       propio cambio en este flush.
+    - Por último, los shares de vehículo `active` cuya unidad pierde un GPS en
+      este flush (`UnitDevice` que se cierra, cambia de unidad o se borra
+      abierto —NEXUS-S3-BLK-02) se encolan con
+      `reason='unit_device_changed'` (`_shares_con_gps_cambiado`), sin cambiar
+      su `status` y salvo los que ya se revocan en este flush. Sin cambios en
+      `UnitDevice`, ninguna consulta.
 
     Si la transacción se confirma, las revocaciones quedan pendientes aunque
     Valkey falle justo después; si se revierte, el rollback se lleva las filas.
@@ -740,6 +839,15 @@ def _anotar_shares(session: Session, _flush_context: Any, _instances: Any) -> No
             ya_en_revocar.add(par)
             revocar.add((*par, _MOTIVO_DERECHO_PERDIDO))
             nuevos.append((*par, _MOTIVO_DERECHO_PERDIDO))
+        # Después (NEXUS-S3-BLK-02): los shares `active` cuya unidad pierde un
+        # GPS. El share sigue `active`; los que ya se revocan en este flush no
+        # se encolan otra vez.
+        for par in _shares_con_gps_cambiado(session):
+            if par in ya_en_revocar:
+                continue
+            ya_en_revocar.add(par)
+            revocar.add((*par, _MOTIVO_GPS_CAMBIADO))
+            nuevos.append((*par, _MOTIVO_GPS_CAMBIADO))
         # Si el mismo share se revoca y se reescribe, gana revocar.
         revocados = {(team_id, member_id) for team_id, member_id, _ in revocar}
         reescribir -= revocados

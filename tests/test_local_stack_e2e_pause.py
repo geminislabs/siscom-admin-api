@@ -60,8 +60,8 @@ def test_e2e_pause_help_sale_con_0_y_menciona_casos_y_codigos():
     )
     assert r.returncode == 0, r.stderr
     ayuda = r.stdout
-    # Los tres casos: corte (sin argumento), extensión y Valkey caído.
-    for caso in ("Corte por pausa", "extension", "valkey-caido"):
+    # Los cuatro casos: corte (sin argumento), extensión, Valkey caído y GPS.
+    for caso in ("Corte por pausa", "extension", "valkey-caido", "reasignar-gps"):
         assert caso in ayuda, caso
     for codigo in ("401", "1008", "142"):
         assert codigo in ayuda, codigo
@@ -70,7 +70,7 @@ def test_e2e_pause_help_sale_con_0_y_menciona_casos_y_codigos():
 
 
 def _casos(caso: str, falla: str = "") -> subprocess.CompletedProcess:
-    """`e2e_pause_casos CASO` con los tres casos sustituidos por stubs que
+    """`e2e_pause_casos CASO` con los cuatro casos sustituidos por stubs que
     anotan su nombre; el de `falla` devuelve 1. Sin Docker ni red."""
     stubs = "".join(
         f"{fn}() {{ echo CORRE:{nombre}; {'return 1' if nombre == falla else ':'}; }}; "
@@ -78,6 +78,7 @@ def _casos(caso: str, falla: str = "") -> subprocess.CompletedProcess:
             ("e2e_case_pause", "corte"),
             ("e2e_case_extension", "extension"),
             ("e2e_case_valkey_down", "valkey-caido"),
+            ("e2e_case_reasignar_gps", "reasignar-gps"),
         )
     )
     return subprocess.run(
@@ -94,12 +95,12 @@ def _corridos(r: subprocess.CompletedProcess) -> list[str]:
     ]
 
 
-def test_e2e_pause_todos_corre_los_tres_casos_en_orden():
+def test_e2e_pause_todos_corre_los_cuatro_casos_en_orden():
     r = _casos("todos")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert _corridos(r) == ["corte", "extension", "valkey-caido"]
+    assert _corridos(r) == ["corte", "extension", "valkey-caido", "reasignar-gps"]
     assert "pasos aún no implementados" not in r.stdout + r.stderr
-    assert "e2e-pause todos: pasan los tres casos" in r.stdout
+    assert "e2e-pause todos: pasan los cuatro casos" in r.stdout
 
 
 @pytest.mark.parametrize(
@@ -108,6 +109,7 @@ def test_e2e_pause_todos_corre_los_tres_casos_en_orden():
         ("corte", ["corte"]),
         ("extension", ["corte", "extension"]),
         ("valkey-caido", ["corte", "extension", "valkey-caido"]),
+        ("reasignar-gps", ["corte", "extension", "valkey-caido", "reasignar-gps"]),
     ],
 )
 def test_e2e_pause_todos_se_detiene_en_el_primer_caso_que_falla(falla, esperados):
@@ -115,10 +117,12 @@ def test_e2e_pause_todos_se_detiene_en_el_primer_caso_que_falla(falla, esperados
     assert r.returncode == 1
     assert _corridos(r) == esperados
     assert f"e2e-pause {falla}: FALLA" in r.stderr
-    assert "pasan los tres casos" not in r.stdout
+    assert "pasan los cuatro casos" not in r.stdout
 
 
-@pytest.mark.parametrize("caso", ["corte", "extension", "valkey-caido"])
+@pytest.mark.parametrize(
+    "caso", ["corte", "extension", "valkey-caido", "reasignar-gps"]
+)
 def test_e2e_pause_caso_suelto_corre_solo_ese_caso(caso):
     r = _casos(caso)
     assert r.returncode == 0, r.stdout + r.stderr

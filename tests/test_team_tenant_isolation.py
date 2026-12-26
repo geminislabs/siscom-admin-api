@@ -1008,6 +1008,105 @@ def test_perdida_de_derecho_en_una_marca_no_revoca_ni_encola_otra_marca(
         )
 
 
+# --- Reasignar el GPS de una unidad compartida entre marcas (NEXUS-S3-BLK-02) ---
+
+
+def _desasignar_gps(_db, _e, asignacion):
+    asignacion.unassigned_at = utcnow()
+
+
+def _mover_gps_en_la_marca(db, e, asignacion):
+    otra = Unit(id=uuid4(), organization_id=e["org_1"].id, name="Otra Marca 1")
+    db.add(otra)
+    db.flush()
+    asignacion.unit_id = otra.id
+
+
+def _mover_gps_a_otra_marca(_db, e, asignacion):
+    asignacion.unit_id = e["unidad_2"].id
+
+
+@pytest.mark.parametrize(
+    "mutar",
+    [
+        pytest.param(_desasignar_gps, id="desasignar"),
+        pytest.param(_mover_gps_en_la_marca, id="mover-en-la-marca"),
+        pytest.param(_mover_gps_a_otra_marca, id="mover-a-unidad-de-otra-marca"),
+    ],
+)
+def test_reasignar_gps_en_una_marca_no_encola_ni_revoca_en_otra(
+    db_session, _dos_marcas_valkey, _escena_dos_marcas, mutar
+):
+    """NEXUS-S3-BLK-02 T8 (inv-92f86dc3): A comparte unidades en dos marcas y
+    la de la marca 1 pierde su GPS. Solo reciben fila los viewers de los teams
+    que comparten esa unidad; ni otro team de la marca 1 ni la marca 2."""
+    fake_valkey, scope_store, issuer = _dos_marcas_valkey
+    e = _escena_dos_marcas
+
+    # Otro team de la marca 1, con A compartiendo una unidad distinta.
+    ahora = utcnow()
+    account_id = e["team_1a"].account_id
+    unidad_3, device_3 = _crear_unidad_con_device(
+        db_session, e["org_1"].id, "Unidad 3", "710000000000003", ahora
+    )
+    b1c, org_b1c = _crear_viewer_en_cuenta(db_session, account_id, "m1c")
+    _crear_team_con_share(
+        db_session, account_id, "Team Marca 1 C", e["a"], b1c, unidad_3, ahora
+    )
+    db_session.commit()
+
+    afectados = [
+        _emitir_token_viewer(db_session, e[v], e[f"org_{v}"], scope_store, issuer)
+        for v in ("b1a", "b1b")
+    ]
+    ajenos = [
+        (
+            _emitir_token_viewer(db_session, viewer, org, scope_store, issuer),
+            unidad,
+            device,
+        )
+        for viewer, org, unidad, device in (
+            (b1c, org_b1c, unidad_3, device_3),
+            (e["b2a"], e["org_b2a"], e["unidad_2"], e["device_2"]),
+            (e["b2b"], e["org_b2b"], e["unidad_2"], e["device_2"]),
+        )
+    ]
+    for tok in afectados:
+        _assert_ve_unidad_compartida(
+            fake_valkey, tok.scope_ref, e["unidad_1"], e["device_1"]
+        )
+    asignacion = (
+        db_session.query(UnitDevice)
+        .filter(UnitDevice.unit_id == e["unidad_1"].id)
+        .one()
+    )
+
+    mutar(db_session, e, asignacion)
+    db_session.flush()
+
+    filas = db_session.execute(select(RevocationOutbox)).scalars().all()
+    assert sorted((str(f.viewer_user_id), f.reason) for f in filas) == sorted(
+        (str(e[v].id), "unit_device_changed") for v in ("b1a", "b1b")
+    )
+
+    db_session.commit()
+
+    assert db_session.execute(select(RevocationOutbox)).scalars().all() == []
+    for tok in afectados:
+        assert fake_valkey.strings[revoked_key(tok.scope_ref)] == "unit_device_changed"
+    for tok, unidad, device in ajenos:
+        assert revoked_key(tok.scope_ref) not in fake_valkey.strings
+        _assert_ve_unidad_compartida(fake_valkey, tok.scope_ref, unidad, device)
+
+    # Al reemitir, los viewers de la marca 1 ya no reciben ese GPS.
+    for v in ("b1a", "b1b"):
+        nuevo = _emitir_token_viewer(
+            db_session, e[v], e[f"org_{v}"], scope_store, issuer
+        )
+        dev_key, _ = scope_keys(nuevo.scope_ref)
+        assert str(e["device_1"].device_ref) not in fake_valkey.hashes.get(dev_key, {})
+
+
 # --- NEXUS-S3-05b2 T5: /suspend solo OWNER ---
 
 

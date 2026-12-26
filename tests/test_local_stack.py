@@ -407,11 +407,17 @@ def _stack_sh(*args: str) -> subprocess.CompletedProcess:
 
 
 @pytest.mark.parametrize("flag", ["--help", "-h"])
-def test_e2e_pause_help_explica_los_tres_casos(flag):
+def test_e2e_pause_help_explica_los_cuatro_casos(flag):
     r = _stack_sh("e2e-pause", flag)
     assert r.returncode == 0, r.stderr
     ayuda = r.stdout
-    for caso in ("Corte por pausa", "extension", "valkey-caido", "todos"):
+    for caso in (
+        "Corte por pausa",
+        "extension",
+        "valkey-caido",
+        "reasignar-gps",
+        "todos",
+    ):
         assert caso in ayuda, caso
     assert "401" in ayuda and "1008" in ayuda and "≤10 s" in ayuda
     assert "docker stop teams-local-valkey" in ayuda
@@ -432,7 +438,10 @@ def test_e2e_pause_caso_desconocido_sale_con_2():
 def test_uso_del_stack_lista_e2e_pause():
     r = _stack_sh()
     assert r.returncode == 2
-    assert "stack.sh e2e-pause [--help] [extension|valkey-caido|todos]" in r.stdout
+    assert (
+        "stack.sh e2e-pause [--help] [extension|valkey-caido|reasignar-gps|todos]"
+        in r.stdout
+    )
     assert "stack.sh ps" in r.stdout
 
 
@@ -1739,3 +1748,175 @@ def test_e2e_pause_help_explica_por_que_el_401_solo_no_basta():
     assert "sin persistencia" in r.stdout
     assert "dt_resolver" in r.stdout and "revocation_outbox" in r.stdout
     assert "401 o 403" in r.stdout
+
+
+# ── Caso 4: quitar el GPS, e2e_case_reasignar_gps (NEXUS-S3-BLK-02 T9) ───────
+# Los fakes del caso 1 más /unit-devices. FAKE_GPS existe mientras la unidad de
+# A está sin GPS; el DELETE deja la marca de corte (FAKE_PAUSA) que miran
+# siscom-api y el vigía.
+
+_UNIT = "cccccccc-0000-0000-0000-00000000000c"
+_ASIG = "99999999-9999-9999-9999-999999999999"
+_IMEI = "860000000000001"
+
+_FAKE_CURL_GPS = _FAKE_CURL_CORTE.replace(
+    'if url.startswith("http://127.0.0.1:18000/")',
+    r"""gps, UNIT, ASIG, IMEI = os.environ["FAKE_GPS"], %r, %r, %r
+if auth == "v4.public.nuevo": responde(int(os.environ["FAKE_NUEVO_CODE"]), [])
+if metodo == "POST" and ruta == "/auth/data-token" and os.path.exists(gps):
+    responde(200, {"token": "v4.public.nuevo"})
+if metodo == "PATCH":
+    responde(200, {"data": {"id": SHARE, "status": json.loads(cuerpo)["status"]}})
+if metodo == "GET" and ruta == "/unit-devices":
+    otra = {"id": SHARE, "unit_id": TEAM, "device_ref": TEAM, "device_id": "otro-equipo"}
+    suya = {"id": ASIG, "unit_id": UNIT, "device_ref": REF, "device_id": IMEI}
+    responde(200, [otra] if os.path.exists(gps) or os.environ.get("FAKE_SIN_ASIG") else [otra, suya])
+if metodo == "DELETE" and ruta == f"/unit-devices/{ASIG}":
+    code = int(os.environ.get("FAKE_DELETE_CODE", "200"))
+    if code == 200:
+        for m in (gps, pausa):
+            with open(m, "w") as f: f.write(str(time.time()))
+        time.sleep(float(os.environ.get("FAKE_DELETE_DUERME", "0")))
+    responde(code, {"message": "x"})
+if metodo == "POST" and ruta == "/unit-devices":
+    code = int(os.environ.get("FAKE_POST_CODE", "201"))
+    if code == 201: os.remove(gps)
+    responde(code, {"id": ASIG})
+if url.startswith("http://127.0.0.1:18000/")""" % (_UNIT, _ASIG, _IMEI),
+    1,
+)
+
+
+def _e2e_gps(tmp_path, *, share_previo: bool = False, pre: str = "", **env):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for nombre, codigo in (("curl", _FAKE_CURL_GPS), ("docker", _FAKE_DOCKER_CORTE)):
+        p = bin_dir / nombre
+        p.write_text(codigo)
+        p.chmod(0o755)
+    log = tmp_path / "llamadas.jsonl"
+    share = f"E2E_SHARE_ID={_SHARE} " if share_previo else ""
+    # Como en cmd_e2e_pause_run: el caso se llama dentro de un `||`.
+    guion = (
+        f'source "{STACK / "stack.sh"}"; {share}'
+        f"E2E_TEAM_ID={_TEAM} E2E_A_MEMBER={_AM} E2E_DEVICE_REF={_REF} "
+        f"E2E_UNIT_ID={_UNIT} E2E_A_TOKEN=tok-a E2E_B_TOKEN=tok-b; "
+        "e2e_case_reasignar_gps || exit 1"
+    )
+    r = subprocess.run(
+        [*pre.split(), "bash", "-c", guion],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "FAKE_LOG": str(log),
+            "FAKE_PAUSA": str(tmp_path / "corte"),
+            "FAKE_GPS": str(tmp_path / "sin-gps"),
+            "FAKE_NUEVO_CODE": "403",
+            "TEAMS_ADMIN_API_PORT": "18090",
+            "TEAMS_SISCOM_API_PORT": "18000",
+            **env,
+        },
+    )
+    llamadas = [json.loads(x) for x in log.read_text().splitlines()]
+    admin = [
+        (c["m"], c["url"].split("/api/v1", 1)[1], c["auth"], c["body"])
+        for c in llamadas
+        if c["bin"] == "curl" and c["url"].startswith("http://127.0.0.1:18090/")
+    ]
+    return r, admin, (tmp_path / "sin-gps").exists()
+
+
+def test_e2e_case_reasignar_gps_pasa_y_registra_los_pasos(tmp_path):
+    r, admin, sin_gps = _e2e_gps(tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    pos = [re.search(_TS_MS + rf" paso {n}: ", r.stdout).start() for n in range(1, 8)]
+    assert pos == sorted(pos)
+    for hito in ("401", "cierre 1008"):
+        assert re.search(
+            _TS_MS + rf" ✅ delta\(desasignación → {hito}\) = \d+ ms ≤ 10000 ms",
+            r.stdout,
+        ), r.stdout
+    assert not sin_gps
+
+    share = f"/teams/{_TEAM}/shares/{_SHARE}"
+    assert [c[:3] for c in admin] == [
+        ("POST", f"/teams/{_TEAM}/members/{_AM}/shares", "tok-a"),
+        ("POST", "/auth/data-token", "tok-b"),
+        ("GET", "/unit-devices", "tok-a"),
+        ("DELETE", f"/unit-devices/{_ASIG}", "tok-a"),
+        ("POST", "/auth/data-token", "tok-b"),
+        # Limpieza: el share se pausa antes de devolver el GPS.
+        ("PATCH", share, "tok-a"),
+        ("GET", "/unit-devices", "tok-a"),
+        ("POST", "/unit-devices", "tok-a"),
+    ]
+    assert json.loads(admin[5][3]) == {"status": "paused"}
+    assert json.loads(admin[7][3]) == {"unit_id": _UNIT, "device_id": _IMEI}
+
+
+def test_e2e_case_reasignar_gps_reanuda_el_share_de_los_casos_anteriores(tmp_path):
+    r, admin, sin_gps = _e2e_gps(tmp_path, share_previo=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert admin[0][:2] == ("PATCH", f"/teams/{_TEAM}/shares/{_SHARE}")
+    assert json.loads(admin[0][3])["status"] == "active"
+    assert not sin_gps
+
+
+@pytest.mark.parametrize(
+    "env,texto",
+    [
+        (
+            {"FAKE_401_TRAS_S": "99", "TEAMS_E2E_CORTE_VENTANA_S": "2"},
+            "B no recibió 401 en 2 s tras la desasignación",
+        ),
+        (
+            {"FAKE_WS_TRAS_S": "20", "TEAMS_E2E_CORTE_VENTANA_S": "2"},
+            "el WS de B no se cerró en 2 s tras la desasignación",
+        ),
+        ({"FAKE_WS_CODE": "1011"}, "se cerró con 1011, no con 1008"),
+        ({"FAKE_NUEVO_CODE": "200"}, "se esperaba 401 o 403 y llegó 200"),
+        ({"FAKE_DELETE_CODE": "500"}, "A desasigna el GPS: se esperaba HTTP 200"),
+    ],
+    ids=["sin-401", "sin-cierre", "cierre-1011", "token-nuevo-lee", "delete-500"],
+)
+def test_e2e_case_reasignar_gps_falla_y_devuelve_el_gps(tmp_path, env, texto):
+    r, _, sin_gps = _e2e_gps(tmp_path, **env)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert texto in r.stderr
+    assert not sin_gps
+
+
+def test_e2e_case_reasignar_gps_falla_si_el_corte_tarda_mas_de_10_s(tmp_path):
+    # El fallo que midió QA (23,9 s): el corte llega, pero fuera del límite.
+    r, _, sin_gps = _e2e_gps(tmp_path, FAKE_401_TRAS_S="10.5")
+    assert r.returncode == 1
+    assert re.search(r"delta\(desasignación → 401\) = \d+ ms > 10000 ms", r.stderr)
+    assert "✅ delta(desasignación → cierre 1008)" in r.stdout
+    assert not sin_gps
+
+
+@pytest.mark.parametrize("env", [{"FAKE_SIN_ASIG": "1"}, {"FAKE_WS_MODO": "rejected"}])
+def test_e2e_case_reasignar_gps_no_quita_el_gps_sin_asignacion_o_sin_ws(tmp_path, env):
+    r, admin, _ = _e2e_gps(tmp_path, **env)
+    assert r.returncode == 1
+    assert not any(c[0] == "DELETE" for c in admin)
+
+
+def test_e2e_case_reasignar_gps_avisa_si_no_puede_devolver_el_gps(tmp_path):
+    r, _, sin_gps = _e2e_gps(tmp_path, FAKE_POST_CODE="500")
+    assert r.returncode == 1
+    assert sin_gps
+    assert "stack.sh seed" in r.stderr
+
+
+@_requiere_perl
+def test_e2e_case_reasignar_gps_techo_agotado_devuelve_el_gps(tmp_path):
+    r, _, sin_gps = _e2e_gps(
+        tmp_path, pre="perl -e alarm(shift);exec(@ARGV) 4", FAKE_DELETE_DUERME="6"
+    )
+    assert r.returncode == -signal.SIGALRM, (r.returncode, r.stderr)
+    assert "se vuelve a asignar" in r.stderr
+    assert not sin_gps

@@ -19,6 +19,7 @@ from app.models.team import Team, TeamMember, TeamShare
 from app.models.unit import Unit
 from app.models.unit_device import UnitDevice
 from app.models.user import User
+from app.services import session_revocation
 from app.services.access_control import (
     ACCESS_FULL,
     ACCESS_SHARED,
@@ -27,6 +28,8 @@ from app.services.access_control import (
     TimeWindow,
     accessible_refs,
 )
+from app.services.scope_store import revoked_key, scope_keys
+from tests import test_session_revocation_unit_rights as _derecho
 
 NOW = datetime(2026, 11, 16, 12, 0, tzinfo=timezone.utc)
 
@@ -660,3 +663,176 @@ def test_t5_sharer_degradado_a_member_sale_de_ventanas_y_shared_refs(
     db_session.commit()
 
     _assert_fuera_de_compartidos(db_session, escena)
+
+
+# --- NEXUS-S3-BLK-02 · T7: el corte por cambio de GPS persiste al reemitir --
+#
+# Al reasignar el GPS de una unidad compartida, el share sigue `active` y B
+# conserva la unidad; lo que pierde es el GPS que se fue. Si el token siguiente
+# lo volviera a traer —aunque fuera con la ventana cerrada—, la revocación solo
+# habría durado hasta el siguiente `POST /auth/data-token`.
+
+store = _derecho.store
+fake_valkey = _derecho.fake_valkey
+issuer = _derecho.issuer
+keypair = _derecho.keypair
+
+
+def _asignacion(db, unit, device):
+    return (
+        db.query(UnitDevice).filter_by(unit_id=unit.id, device_id=device.device_id)
+    ).one()
+
+
+def _asignar(db, unit, device, desde):
+    db.add(UnitDevice(unit_id=unit.id, device_id=device.device_id, assigned_at=desde))
+
+
+def _alcance_de_b(client, escena, issuer, store, keypair, valkey):
+    """`POST /auth/data-token` como B → `(scope_ref, dev, unit)` de Valkey."""
+    res = _derecho._pedir_data_token(client, escena["viewer"], issuer, store)
+    assert res.status_code == 200, res.text
+    scope_ref = _derecho._scope_ref_de_token(keypair[1], res.json()["token"])
+    dev, unit = (
+        {ref: json.loads(raw) for ref, raw in valkey.hashes.get(clave, {}).items()}
+        for clave in scope_keys(scope_ref)
+    )
+    return scope_ref, dev, unit
+
+
+def _unidad_destino(db, escena, destino):
+    if destino == "otra-unidad":
+        org_id = escena["ajena"].organization_id
+    elif destino == "otra-organizacion":
+        org = Organization(
+            id=uuid4(),
+            account_id=escena["team"].account_id,
+            name="Destino",
+            status="ACTIVE",
+        )
+        db.add(org)
+        db.flush()
+        org_id = org.id
+    else:
+        org_id = _otra_marca(db).id
+    unidad = Unit(id=uuid4(), organization_id=org_id, name="Destino")
+    db.add(unidad)
+    db.commit()
+    return unidad
+
+
+@pytest.mark.parametrize("con_gps_nuevo", [False, True], ids=["sin-gps", "gps-nuevo"])
+@pytest.mark.parametrize("destino", ["otra-unidad", "otra-organizacion", "otra-marca"])
+def test_t7_data_token_tras_reasignar_no_trae_el_gps_viejo(
+    authenticated_client,
+    db_session,
+    escena,
+    store,
+    issuer,
+    keypair,
+    fake_valkey,
+    destino,
+    con_gps_nuevo,
+):
+    session_revocation.registrar()
+    ajena, viejo = escena["ajena"], escena["dev_ajeno"]
+    pedir = (authenticated_client, escena, issuer, store, keypair, fake_valkey)
+
+    scope_antes, dev, unit = _alcance_de_b(*pedir)
+    assert unit[str(ajena.unit_ref)]["access"] == ACCESS_SHARED
+    assert dev[str(viejo.device_ref)]["access"] == ACCESS_SHARED
+
+    unidad_destino = _unidad_destino(db_session, escena, destino)
+    ahora = datetime.now(timezone.utc)
+    _asignacion(db_session, ajena, viejo).unassigned_at = ahora
+    viejo.organization_id = unidad_destino.organization_id
+    _asignar(db_session, unidad_destino, viejo, ahora)
+    nuevo = None
+    if con_gps_nuevo:
+        nuevo = Device(device_id="7" * 15, status="asignado")
+        db_session.add(nuevo)
+        db_session.flush()
+        _asignar(db_session, ajena, nuevo, ahora)
+    db_session.commit()
+
+    # Dos emisiones: el GPS viejo no vuelve en ninguna renovación.
+    for _ in range(2):
+        scope_ref, dev, unit = _alcance_de_b(*pedir)
+        assert scope_ref != scope_antes
+        assert unit[str(ajena.unit_ref)]["access"] == ACCESS_SHARED
+        assert str(unidad_destino.unit_ref) not in unit
+        assert str(viejo.device_ref) not in dev
+        assert viejo.device_id not in {g["id"] for g in dev.values()}
+        esperados = {str(escena["dev_propio"].device_ref)}
+        if nuevo is not None:
+            esperados.add(str(nuevo.device_ref))
+            concesion = dev[str(nuevo.device_ref)]
+            assert concesion["access"] == ACCESS_SHARED
+            assert concesion["id"] == nuevo.device_id
+            # Desde que entró en la unidad, no desde que se creó el share.
+            (ventana,) = concesion["windows"]
+            assert datetime.fromisoformat(ventana["from"]) == ahora
+            assert ventana["to"] is None
+        assert set(dev) == esperados
+
+    # El alcance anterior quedó cortado.
+    assert fake_valkey.strings[revoked_key(scope_antes)] == "unit_device_changed"
+
+
+def test_t7_shared_refs_tampoco_trae_el_gps_viejo(db_session, escena):
+    """Es lo que usa `ventanas_compartidas_de` al alargar un share."""
+    asignacion = _asignacion(db_session, escena["ajena"], escena["dev_ajeno"])
+    asignacion.unassigned_at = NOW - timedelta(days=1)
+    db_session.commit()
+
+    compartidas = _compartidas(db_session, escena)
+    assert escena["ajena"].unit_ref in compartidas.units
+    assert compartidas.devices == {}
+
+
+def test_t7_gps_movido_a_otra_unidad_compartida_solo_se_ve_por_la_nueva(
+    db_session, escena
+):
+    """
+    Si el destino también se comparte con B, el GPS entra por esa unidad y
+    desde que llegó a ella: no arrastra el tramo de la unidad anterior.
+    """
+    llegada = NOW - timedelta(days=1)
+    otra = Unit(
+        id=uuid4(), organization_id=escena["ajena"].organization_id, name="Otra"
+    )
+    db_session.add(otra)
+    db_session.flush()
+    asignacion = _asignacion(db_session, escena["ajena"], escena["dev_ajeno"])
+    asignacion.unassigned_at = llegada - timedelta(days=2)
+    _asignar(db_session, otra, escena["dev_ajeno"], llegada)
+    db_session.add(
+        TeamShare(
+            id=uuid4(),
+            team_id=escena["team"].id,
+            member_id=escena["m_sharer"].id,
+            source_type="vehicle",
+            unit_id=otra.id,
+            status="active",
+            created_at=NOW - timedelta(days=10),
+            updated_at=NOW - timedelta(days=10),
+        )
+    )
+    db_session.commit()
+
+    equipo = _refs(db_session, escena).devices[escena["dev_ajeno"].device_ref]
+    assert equipo.access == ACCESS_SHARED
+    assert equipo.windows == (TimeWindow(start=llegada),)
+
+
+def test_t7_lo_propio_conserva_el_historico_del_gps_retirado(db_session, escena):
+    """Control: el filtro es de lo compartido. Quien tiene la unidad por
+    derecho propio sigue viendo el tramo en que el GPS estuvo en ella."""
+    salida = NOW - timedelta(days=5)
+    asignacion = _asignacion(db_session, escena["propia"], escena["dev_propio"])
+    asignacion.unassigned_at = salida
+    db_session.commit()
+
+    equipo = _refs(db_session, escena).devices[escena["dev_propio"].device_ref]
+    assert equipo.access == ACCESS_FULL
+    assert equipo.windows == (TimeWindow(start=NOW - timedelta(days=365), end=salida),)

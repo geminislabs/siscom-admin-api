@@ -93,11 +93,12 @@ el viewer B queda cortado en 10 s o menos, aunque Valkey haya estado caído dura
 pausa. Cada paso se imprime con su marca de tiempo (ISO-8601 UTC con milisegundos).
 
 ```bash
-./local-stack/stack.sh e2e-pause --help        # explica los tres casos (sale con 0)
+./local-stack/stack.sh e2e-pause --help        # explica los cuatro casos (sale con 0)
 ./local-stack/stack.sh e2e-pause               # caso 1: corte por pausa
 ./local-stack/stack.sh e2e-pause extension     # caso 2: extender no corta
 ./local-stack/stack.sh e2e-pause valkey-caido  # caso 3: Valkey caído durante la pausa
-./local-stack/stack.sh e2e-pause todos         # los tres, en ese orden
+./local-stack/stack.sh e2e-pause reasignar-gps # caso 4: A le quita el GPS a la unidad compartida
+./local-stack/stack.sh e2e-pause todos         # los cuatro, en ese orden
 ```
 
 1. **Corte por pausa** (sin argumento). A comparte, B obtiene 200 en
@@ -112,6 +113,14 @@ pausa. Cada paso se imprime con su marca de tiempo (ISO-8601 UTC con milisegundo
    siguiente emisión de B vacía el outbox, escribe `dt:scope:<ref>:revoked` y el scope
    nuevo no incluye la unidad. Solo se para y arranca `teams-local-valkey`, y el guion
    comprueba con `docker ps` que ningún otro contenedor cambió.
+4. **`reasignar-gps`** (NEXUS-S3-BLK-02). A comparte, B obtiene 200 y abre el
+   WebSocket. Después A desasigna el GPS con `DELETE /unit-devices/{id}`, sin pausar el
+   share. En 10 s o menos B debe recibir 401 y el cierre 1008. B pide además otro data
+   token, y siscom-api debe responder 401 o 403 para ese GPS. El caso mide el
+   `DELETE`, que es lo que corta a B; no asigna el GPS a otra unidad, porque la siembra
+   solo le da una a A. Al terminar, pase o falle, A pausa el share y vuelve a asignar el GPS a su
+   unidad (`POST /unit-devices`). Si el guion aborta, lo hace una trap `EXIT`. Si tampoco
+   se pudo, `./local-stack/stack.sh seed` lo restaura.
 
 Toda la ejecución corre bajo un techo de `perl alarm` (`TEAMS_E2E_TIMEOUT`, 180 s por
 defecto). Si se agota, el guion sale con **142**. Los demás códigos son 0 si pasa, 1 si
@@ -138,8 +147,9 @@ Salida esperada del caso 1 (las horas, los ids y los deltas varían):
 [2026-12-13T18:00:07.060Z] ✅ e2e-pause corte: pasa
 ```
 
-Los casos `extension` y `valkey-caido` terminan con `✅ e2e-pause extension: pasa` y
-`✅ e2e-pause valkey-caido: pasa`. El caso con Valkey caído imprime antes las
+Los demás casos terminan con `✅ e2e-pause <caso>: pasa`. En `reasignar-gps` los deltas
+se miden desde el `DELETE`: `✅ delta(desasignación → 401) = … ms ≤ 10000 ms` y
+`✅ delta(desasignación → cierre 1008) = … ms ≤ 10000 ms`. El caso con Valkey caído imprime antes las
 comprobaciones de `revocation_outbox` sin filas de B, `EXISTS dt:scope:<ref>:revoked = 1`
 y `docker ps` sin otros contenedores cambiados.
 
@@ -169,7 +179,7 @@ escenario A/B/C/D, puertos solo en loopback, `DATA_TOKEN_ENFORCED=true`, mismo
 
 `tests/test_local_stack_e2e_pause.py` corre `bash -n` sobre `stack.sh` (y
 `shellcheck` si está instalado), comprueba que `e2e-pause --help` sale con 0 y
-menciona los tres casos, 401, 1008, 142 y el límite de 7 s del cierre, y que el guion no nombra la VPN ni
+menciona los cuatro casos, 401, 1008, 142 y el límite de 7 s del cierre, y que el guion no nombra la VPN ni
 dominios de producción. Además prueba `e2e/ws_watch.py` contra un servidor
 `websockets.serve` en 127.0.0.1: si el servidor cierra con 1008, el vigía sale
 con 0; si cierra con 1000, sale con 1.

@@ -30,8 +30,15 @@ logger = logging.getLogger(__name__)
 # Motivos válidos de una fila. La base no tiene CHECK (migración 050): las
 # historias que añadan motivos (05b1, 05b2, 05b3) los añaden aquí, sin migrar.
 # `unit_right_lost` (05b3): quien comparte pierde el derecho sobre la unidad.
+# `unit_device_changed` (BLK-02): el GPS de una unidad compartida se desasigna
+# o se mueve a otra unidad; el viewer del share pierde el dispositivo.
 Motivo = Literal[
-    "paused", "revoked", "shortened", "membership_ended", "unit_right_lost"
+    "paused",
+    "revoked",
+    "shortened",
+    "membership_ended",
+    "unit_right_lost",
+    "unit_device_changed",
 ]
 MOTIVOS: tuple[str, ...] = (
     "paused",
@@ -39,6 +46,7 @@ MOTIVOS: tuple[str, ...] = (
     "shortened",
     "membership_ended",
     "unit_right_lost",
+    "unit_device_changed",
 )
 
 # `last_error` guarda solo el tipo de la excepción, nunca su mensaje: el de un

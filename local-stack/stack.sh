@@ -9,8 +9,9 @@
 #   ./local-stack/stack.sh down      apaga el stack (conserva volúmenes)
 #   ./local-stack/stack.sh reset     apaga y borra volúmenes de ESTE stack
 #   ./local-stack/stack.sh ps        contenedores de este stack
-#   ./local-stack/stack.sh e2e-pause [--help] [extension|valkey-caido|todos]
-#                                    guion E2E: pausar un share corta a B en ≤10 s
+#   ./local-stack/stack.sh e2e-pause [--help] [extension|valkey-caido|reasignar-gps|todos]
+#                                    guion E2E: pausar un share, o quitarle el
+#                                    GPS a su unidad, corta a B en ≤10 s
 #
 # Solo toca el proyecto compose `siscom-teams-local`. `up` compara `docker ps`
 # antes y después para demostrar que ningún contenedor ajeno cambió.
@@ -151,7 +152,7 @@ E2E_SALIDA_TECHO=142
 
 e2e_pause_help() {
   cat <<AYUDA
-Uso: ./local-stack/stack.sh e2e-pause [--help|-h] [extension|valkey-caido|todos]
+Uso: ./local-stack/stack.sh e2e-pause [--help|-h] [extension|valkey-caido|reasignar-gps|todos]
 
 Guion E2E del corte de un share (NEXUS-S3-05c). Demuestra contra el stack
 local, sin un Valkey falso, que cuando A pausa el share de su unidad el viewer
@@ -204,7 +205,21 @@ Casos:
                    contenedor se toca: el estado de los demás teams-local-* y
                    de los contenedores ajenos se compara antes y después, y si
                    algo cambió el caso falla.
-  todos            Corre los tres casos en ese orden; se detiene en el primero
+  reasignar-gps    Corte al quitarle el GPS a la unidad (NEXUS-S3-BLK-02):
+                     1. A comparte (o reanuda) su unidad con B.
+                     2. B obtiene 200 en /communications/latest.
+                     3. B abre el WebSocket.
+                     4. A desasigna el GPS: DELETE /unit-devices/{id}. El
+                        share NO se pausa: sigue activo.
+                     5. En ≤10 s B recibe 401 en /communications/latest y el
+                        WebSocket se cierra con código 1008.
+                     6. B pide otro data token y siscom-api le responde 401 o
+                        403 para ese GPS: renovar no devuelve el acceso.
+                     7. Limpieza: A pausa el share y vuelve a asignar el GPS a
+                        su unidad (POST /unit-devices). Si el guion aborta
+                        antes, una trap EXIT lo reasigna; si tampoco pudiera,
+                        ./local-stack/stack.sh seed lo restaura.
+  todos            Corre los cuatro casos en ese orden; se detiene en el primero
                    que falle.
 
 Prerrequisitos:
@@ -230,7 +245,7 @@ cmd_e2e_pause() {
   case "${1:-}" in
     -h | --help) e2e_pause_help; return 0 ;;
     "") ;;
-    extension | valkey-caido | todos) caso=$1 ;;
+    extension | valkey-caido | reasignar-gps | todos) caso=$1 ;;
     *)
       echo "❌ caso desconocido: $1" >&2
       e2e_pause_help >&2
@@ -337,9 +352,11 @@ e2e_es_uuid() {
 
 # e2e_admin METODO RUTA TOKEN [CUERPO] → E2E_CODE y E2E_BODY.
 # La base es siempre http://127.0.0.1:${ADMIN_PORT}/api/v1: ningún otro host.
+# E2E_ADMIN_MAX_S acota la llamada (0 = sin límite propio: manda perl alarm).
+E2E_ADMIN_MAX_S=0
 e2e_admin() {
   local metodo=$1 ruta=$2 token=$3 cuerpo=${4:-} salida
-  local -a args=(-sS -X "$metodo" -H "Authorization: Bearer ${token}" -w $'\n%{http_code}')
+  local -a args=(-sS --max-time "$E2E_ADMIN_MAX_S" -X "$metodo" -H "Authorization: Bearer ${token}" -w $'\n%{http_code}')
   if [ -n "$cuerpo" ]; then
     args+=(-H 'Content-Type: application/json' -d "$cuerpo")
   fi
@@ -475,14 +492,15 @@ e2e_data_token() {
   [ -n "$E2E_DT" ] || { e2e_falla "POST /auth/data-token sin token"; return 1; }
 }
 
-# e2e_asegura_corte ETIQUETA DESDE_MS HASTA_MS [LIMITE_MS]: imprime el delta y
-# falla si supera LIMITE_MS (E2E_CORTE_LIMITE_MS por defecto).
+# e2e_asegura_corte ETIQUETA DESDE_MS HASTA_MS [LIMITE_MS] [ACCION]: imprime el
+# delta desde ACCION (pausa por defecto) y falla si supera LIMITE_MS
+# (E2E_CORTE_LIMITE_MS por defecto).
 e2e_asegura_corte() {
-  local delta=$(($3 - $2)) limite=${4:-$E2E_CORTE_LIMITE_MS}
+  local delta=$(($3 - $2)) limite=${4:-$E2E_CORTE_LIMITE_MS} accion=${5:-pausa}
   if [ "$delta" -le "$limite" ]; then
-    e2e_paso "✅ delta(pausa → $1) = ${delta} ms ≤ ${limite} ms"
+    e2e_paso "✅ delta(${accion} → $1) = ${delta} ms ≤ ${limite} ms"
   else
-    e2e_falla "delta(pausa → $1) = ${delta} ms > ${limite} ms"
+    e2e_falla "delta(${accion} → $1) = ${delta} ms > ${limite} ms"
   fi
 }
 
@@ -504,10 +522,99 @@ for linea in open(sys.argv[1], encoding="utf-8"):
 # e2e_ws_corta PID: termina el vigía si sigue vivo (el --deadline lo acota igual).
 e2e_ws_corta() { kill "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; }
 
+# Vigía del WS de B en curso: PID y log (los deja e2e_abre_ws_de_b).
+E2E_WS_PID=
+E2E_WS_LOG=
+
+# e2e_suelta_ws: termina el vigía y borra su log.
+e2e_suelta_ws() { e2e_ws_corta "$E2E_WS_PID"; rm -f "$E2E_WS_LOG"; }
+
+# e2e_abre_ws_de_b: B abre el WS con ws_watch.py (websockets) dentro de
+# teams-local-admin-api y con E2E_DT, que viaja por el entorno, nunca por argv.
+# Registra el paso 3 cuando el WS está abierto.
+e2e_abre_ws_de_b() {
+  local fin
+  E2E_WS_LOG=$(mktemp "${TMPDIR:-/tmp}/e2e-ws.XXXXXX") || { e2e_falla "mktemp falló"; return 1; }
+  E2E_DATA_TOKEN="$E2E_DT" docker exec -i -e E2E_DATA_TOKEN teams-local-admin-api \
+    python - "${E2E_WS_BASE}?device_ids=${E2E_DEVICE_REF}" --deadline "$E2E_WS_DEADLINE_S" \
+    <"$PWD/e2e/ws_watch.py" >"$E2E_WS_LOG" &
+  E2E_WS_PID=$!
+  fin=$(($(e2e_marca_ms) + E2E_WS_OPEN_S * 1000))
+  until [ -n "$(e2e_ws_campo "$E2E_WS_LOG" open '"sí"')" ]; do
+    if ! kill -0 "$E2E_WS_PID" 2>/dev/null || [ "$(e2e_marca_ms)" -ge "$fin" ]; then
+      e2e_falla "el WS de B no se abrió en ${E2E_WS_OPEN_S} s: $(head -c 300 "$E2E_WS_LOG")"
+      e2e_suelta_ws
+      return 1
+    fi
+    sleep 0.2
+  done
+  step 3 "B abrió el WS (subprotocolo $(e2e_ws_campo "$E2E_WS_LOG" open 'd.get("subprotocol")'))"
+}
+
+# e2e_mide_corte ACCION DESDE_MS: sondea communications/latest con el MISMO
+# token de B hasta el 401 y, a la vez y con la misma ventana, vigila el cierre
+# del WS (paso 5). Exige 401 y cierre 1008 en ≤10 s desde DESDE_MS. Deja el
+# instante del cierre 1008 en E2E_T1008 (vacío si no llegó) y suelta el vigía.
+e2e_mide_corte() {
+  local accion=$1 desde=$2 t401="" fin codigo rc=0
+  E2E_T1008=
+  fin=$((desde + E2E_CORTE_VENTANA_S * 1000))
+  while :; do
+    if [ -z "$t401" ]; then
+      e2e_siscom_latest "$E2E_DT" || { e2e_suelta_ws; return 1; }
+      case "$E2E_CODE" in
+        401)
+          step 5 "B recibe HTTP 401 en communications/latest"
+          t401=${E2E_PASO_MS[5]}
+          ;;
+        200) ;;
+        *)
+          e2e_suelta_ws
+          e2e_falla "communications/latest tras la ${accion}: se esperaba 200 o 401 y llegó $E2E_CODE: ${E2E_BODY:0:300}"
+          return 1
+          ;;
+      esac
+    fi
+    if [ -z "$E2E_T1008" ]; then
+      codigo=$(e2e_ws_campo "$E2E_WS_LOG" close 'd.get("code")')
+      if [ -n "$codigo" ]; then
+        step 5 "el WS de B se cerró con código ${codigo} ($(e2e_ws_campo "$E2E_WS_LOG" close 'd.get("reason")'); t_epoch servidor-cliente $(e2e_ws_campo "$E2E_WS_LOG" close 'd["t_epoch"]'))"
+        if [ "$codigo" != 1008 ]; then
+          e2e_suelta_ws
+          e2e_falla "el WS se cerró con ${codigo}, no con 1008"
+          return 1
+        fi
+        E2E_T1008=${E2E_PASO_MS[5]}
+      elif ! kill -0 "$E2E_WS_PID" 2>/dev/null; then
+        # ws_watch salió sin cierre: rejected, error o timeout.
+        e2e_falla "ws_watch terminó sin cierre: $(tail -c 300 "$E2E_WS_LOG")"
+        e2e_suelta_ws
+        return 1
+      fi
+    fi
+    [ -n "$t401" ] && [ -n "$E2E_T1008" ] && break
+    if [ "$(e2e_marca_ms)" -ge "$fin" ]; then
+      e2e_suelta_ws
+      [ -n "$t401" ] || e2e_falla "B no recibió 401 en ${E2E_CORTE_VENTANA_S} s tras la ${accion}"
+      [ -n "$E2E_T1008" ] || e2e_falla "el WS de B no se cerró en ${E2E_CORTE_VENTANA_S} s tras la ${accion}"
+      return 1
+    fi
+    sleep 0.25
+  done
+
+  wait "$E2E_WS_PID" || { e2e_falla "ws_watch salió con $? pese al cierre 1008"; rc=1; }
+  rm -f "$E2E_WS_LOG"
+
+  # Las dos se evalúan e imprimen siempre.
+  e2e_asegura_corte "401" "$desde" "$t401" "" "$accion" || rc=1
+  e2e_asegura_corte "cierre 1008" "$desde" "$E2E_T1008" "" "$accion" || rc=1
+  return "$rc"
+}
+
 # e2e_case_pause: requiere e2e_setup. A comparte, B lee (200) y abre el WS, A
 # pausa y en ≤10 s B recibe 401 en communications/latest y el cierre 1008.
 e2e_case_pause() {
-  local caduca ws_log ws_pid t_pausa t401="" t1008="" fin ahora codigo rc=0
+  local caduca t_pausa rc=0
 
   # 1. A comparte su unidad con el team, vigente una hora.
   caduca=$(python3 -c 'import datetime as t; print((t.datetime.now(t.timezone.utc)+t.timedelta(hours=1)).isoformat())')
@@ -527,93 +634,24 @@ e2e_case_pause() {
   e2e_espera 200 "B lee communications/latest antes de la pausa" || return 1
   step 2 "B obtiene HTTP 200 en /devices/${E2E_DEVICE_REF}/communications/latest"
 
-  # 3. B abre el WS con ws_watch.py (websockets) dentro de teams-local-admin-api.
-  #    El token viaja por el entorno, nunca por argv.
-  ws_log=$(mktemp "${TMPDIR:-/tmp}/e2e-ws.XXXXXX") || { e2e_falla "mktemp falló"; return 1; }
-  E2E_DATA_TOKEN="$E2E_DT" docker exec -i -e E2E_DATA_TOKEN teams-local-admin-api \
-    python - "${E2E_WS_BASE}?device_ids=${E2E_DEVICE_REF}" --deadline "$E2E_WS_DEADLINE_S" \
-    <"$PWD/e2e/ws_watch.py" >"$ws_log" &
-  ws_pid=$!
-  fin=$(($(e2e_marca_ms) + E2E_WS_OPEN_S * 1000))
-  until [ -n "$(e2e_ws_campo "$ws_log" open '"sí"')" ]; do
-    if ! kill -0 "$ws_pid" 2>/dev/null || [ "$(e2e_marca_ms)" -ge "$fin" ]; then
-      e2e_ws_corta "$ws_pid"
-      e2e_falla "el WS de B no se abrió en ${E2E_WS_OPEN_S} s: $(head -c 300 "$ws_log")"
-      rm -f "$ws_log"
-      return 1
-    fi
-    sleep 0.2
-  done
-  step 3 "B abrió el WS (subprotocolo $(e2e_ws_campo "$ws_log" open 'd.get("subprotocol")'))"
+  # 3. B abre el WS.
+  e2e_abre_ws_de_b || return 1
 
   # 4. A pausa. La marca se toma ANTES de mandar el PATCH: el delta medido es
   #    una cota superior del real.
   step 4 "A pausa el share ${E2E_SHARE_ID}"
   t_pausa=${E2E_PASO_MS[4]}
   e2e_admin PATCH "/teams/${E2E_TEAM_ID}/shares/${E2E_SHARE_ID}" "$E2E_A_TOKEN" \
-    '{"status":"paused"}' || { e2e_ws_corta "$ws_pid"; rm -f "$ws_log"; return 1; }
-  e2e_espera 200 "A pausa el share" || { e2e_ws_corta "$ws_pid"; rm -f "$ws_log"; return 1; }
+    '{"status":"paused"}' || { e2e_suelta_ws; return 1; }
+  e2e_espera 200 "A pausa el share" || { e2e_suelta_ws; return 1; }
   e2e_paso "PATCH respondió 200 (status $(e2e_campo 'd["data"]["status"]'))"
 
-  # 5. Polling de communications/latest con el MISMO token de B hasta el 401,
-  #    y vigilancia del cierre del WS, a la vez y con la misma ventana.
-  fin=$((t_pausa + E2E_CORTE_VENTANA_S * 1000))
-  while :; do
-    if [ -z "$t401" ]; then
-      e2e_siscom_latest "$E2E_DT" || { e2e_ws_corta "$ws_pid"; rm -f "$ws_log"; return 1; }
-      case "$E2E_CODE" in
-        401)
-          step 5 "B recibe HTTP 401 en communications/latest"
-          t401=${E2E_PASO_MS[5]}
-          ;;
-        200) ;;
-        *)
-          e2e_ws_corta "$ws_pid"
-          rm -f "$ws_log"
-          e2e_falla "communications/latest tras la pausa: se esperaba 200 o 401 y llegó $E2E_CODE: ${E2E_BODY:0:300}"
-          return 1
-          ;;
-      esac
-    fi
-    if [ -z "$t1008" ]; then
-      codigo=$(e2e_ws_campo "$ws_log" close 'd.get("code")')
-      if [ -n "$codigo" ]; then
-        step 5 "el WS de B se cerró con código ${codigo} ($(e2e_ws_campo "$ws_log" close 'd.get("reason")'); t_epoch servidor-cliente $(e2e_ws_campo "$ws_log" close 'd["t_epoch"]'))"
-        t1008=${E2E_PASO_MS[5]}
-        if [ "$codigo" != 1008 ]; then
-          wait "$ws_pid" 2>/dev/null || true
-          rm -f "$ws_log"
-          e2e_falla "el WS se cerró con ${codigo}, no con 1008"
-          return 1
-        fi
-      elif ! kill -0 "$ws_pid" 2>/dev/null; then
-        # ws_watch salió sin cierre: rejected, error o timeout.
-        wait "$ws_pid" 2>/dev/null || true
-        e2e_falla "ws_watch terminó sin cierre: $(tail -c 300 "$ws_log")"
-        rm -f "$ws_log"
-        return 1
-      fi
-    fi
-    [ -n "$t401" ] && [ -n "$t1008" ] && break
-    ahora=$(e2e_marca_ms)
-    if [ "$ahora" -ge "$fin" ]; then
-      e2e_ws_corta "$ws_pid"
-      rm -f "$ws_log"
-      [ -n "$t401" ] || e2e_falla "B no recibió 401 en ${E2E_CORTE_VENTANA_S} s tras la pausa"
-      [ -n "$t1008" ] || e2e_falla "el WS de B no se cerró en ${E2E_CORTE_VENTANA_S} s tras la pausa"
-      return 1
-    fi
-    sleep 0.25
-  done
-
-  wait "$ws_pid" || { e2e_falla "ws_watch salió con $? pese al cierre 1008"; rc=1; }
-  rm -f "$ws_log"
-
-  # Aserciones: las tres se evalúan e imprimen siempre. La última es el
-  # criterio 3 de 05d (cierre 1008 en ≤7 s).
-  e2e_asegura_corte "401" "$t_pausa" "$t401" || rc=1
-  e2e_asegura_corte "cierre 1008" "$t_pausa" "$t1008" || rc=1
-  e2e_asegura_corte "cierre 1008" "$t_pausa" "$t1008" "$E2E_WS_LIMITE_MS" || rc=1
+  # 5. 401 y cierre 1008 en ≤10 s y, aparte, el criterio 3 de 05d: el cierre
+  #    1008 en ≤7 s. Las tres aserciones se evalúan e imprimen siempre.
+  e2e_mide_corte pausa "$t_pausa" || rc=1
+  if [ -n "$E2E_T1008" ]; then
+    e2e_asegura_corte "cierre 1008" "$t_pausa" "$E2E_T1008" "$E2E_WS_LIMITE_MS" || rc=1
+  fi
   return "$rc"
 }
 
@@ -1004,6 +1042,136 @@ e2e_valkey_caido_pasos() {
   return "$rc"
 }
 
+# ── Caso 4: quitarle el GPS a la unidad (NEXUS-S3-BLK-02 T9) ────────────────
+# GPS (device_id) que este guion desasignó y aún no ha devuelto a E2E_UNIT_ID.
+# Vacío si no hay nada que restaurar: lo mira la trap.
+E2E_GPS_QUITADO=
+
+# e2e_gps_vigente: lee por la API la asignación activa de E2E_DEVICE_REF en
+# E2E_UNIT_ID. Deja E2E_ASIGNACION_ID y E2E_GPS_ID, vacíos si no hay ninguna.
+# Falla solo si la API no respondió 200.
+e2e_gps_vigente() {
+  local fila
+  E2E_ASIGNACION_ID=
+  E2E_GPS_ID=
+  e2e_admin GET /unit-devices "$E2E_A_TOKEN" || return 1
+  e2e_espera 200 "A lista sus asignaciones de GPS" || return 1
+  fila=$(E2E_U="$E2E_UNIT_ID" E2E_R="$E2E_DEVICE_REF" e2e_campo \
+    'next((x["id"] + " " + x["device_id"] for x in d if (x["unit_id"], x["device_ref"]) == tuple(map(__import__("os").environ.get, ("E2E_U", "E2E_R")))), "")') ||
+    { e2e_falla "GET /unit-devices: respuesta ilegible: ${E2E_BODY:0:300}"; return 1; }
+  read -r E2E_ASIGNACION_ID E2E_GPS_ID <<<"$fila" || true
+}
+
+# e2e_gps_devuelve: A vuelve a asignar el GPS a su unidad. No hace nada si la
+# asignación sigue vigente (p. ej. el DELETE no llegó a aplicarse).
+e2e_gps_devuelve() {
+  local gps=$E2E_GPS_QUITADO
+  e2e_gps_vigente || return 1
+  if [ -z "$E2E_ASIGNACION_ID" ]; then
+    e2e_admin POST /unit-devices "$E2E_A_TOKEN" \
+      "{\"unit_id\":\"${E2E_UNIT_ID}\",\"device_id\":\"${gps}\"}" || return 1
+    e2e_espera 201 "A vuelve a asignar el GPS a su unidad" || return 1
+  fi
+  E2E_GPS_QUITADO=
+}
+
+# Trap EXIT: si el guion aborta (falla, techo de perl alarm, Ctrl-C) con la
+# unidad de A sin GPS, se lo devuelve. Cada llamada va acotada: aquí la alarma
+# ya saltó y no hay otro techo.
+e2e_gps_rescate() {
+  [ -n "$E2E_GPS_QUITADO" ] || return 0
+  echo "⚠️  el guion terminó con la unidad de A sin GPS: se vuelve a asignar" >&2
+  E2E_ADMIN_MAX_S=10
+  e2e_gps_devuelve ||
+    echo "❌ no se pudo devolver el GPS: corre ./local-stack/stack.sh seed" >&2
+}
+
+# e2e_case_reasignar_gps: requiere e2e_setup. Corre los pasos y, pase lo que
+# pase, deja el share pausado y el GPS otra vez en la unidad de A.
+e2e_case_reasignar_gps() {
+  local rc=0
+  e2e_reasignar_gps_pasos || rc=1
+  [ -n "$E2E_GPS_QUITADO" ] || return "$rc"
+
+  # 7. Primero la pausa: con el share activo, devolver el GPS reabriría a B.
+  step 7 "limpieza: A pausa el share ${E2E_SHARE_ID} y vuelve a asignar el GPS a la unidad ${E2E_UNIT_ID}"
+  { e2e_admin PATCH "/teams/${E2E_TEAM_ID}/shares/${E2E_SHARE_ID}" "$E2E_A_TOKEN" \
+    '{"status":"paused"}' && e2e_espera 200 "A pausa el share al limpiar"; } || rc=1
+  if e2e_gps_devuelve; then
+    trap - EXIT
+    e2e_paso "GPS de vuelta en la unidad ${E2E_UNIT_ID}"
+  else
+    rc=1 # la trap EXIT lo reintenta
+  fi
+  return "$rc"
+}
+
+e2e_reasignar_gps_pasos() {
+  local caduca t_quita rc=0
+
+  # 1. A comparte (o reanuda el share de los casos anteriores).
+  caduca=$(e2e_iso_en 3600)
+  if [ -n "${E2E_SHARE_ID:-}" ]; then
+    step 1 "A reanuda el share ${E2E_SHARE_ID} (expires_at ${caduca})"
+    e2e_admin PATCH "/teams/${E2E_TEAM_ID}/shares/${E2E_SHARE_ID}" "$E2E_A_TOKEN" \
+      "{\"status\":\"active\",\"expires_at\":\"${caduca}\"}" || return 1
+    e2e_espera 200 "A reanuda el share" || return 1
+  else
+    step 1 "A comparte la unidad ${E2E_UNIT_ID} (expires_at ${caduca})"
+    e2e_admin POST "/teams/${E2E_TEAM_ID}/members/${E2E_A_MEMBER}/shares" "$E2E_A_TOKEN" \
+      "{\"source_type\":\"vehicle\",\"unit_id\":\"${E2E_UNIT_ID}\",\"expires_at\":\"${caduca}\"}" ||
+      return 1
+    e2e_espera 201 "A comparte la unidad" || return 1
+    E2E_SHARE_ID=$(e2e_campo 'd["data"]["id"]')
+    e2e_es_uuid "$E2E_SHARE_ID" || { e2e_falla "POST shares sin id: ${E2E_BODY:0:300}"; return 1; }
+  fi
+  [ "$(e2e_campo 'd["data"]["status"]')" = active ] ||
+    { e2e_falla "el share no quedó activo: ${E2E_BODY:0:300}"; return 1; }
+
+  # 2. B pide su data token y lee la última posición: 200.
+  e2e_data_token "$E2E_B_TOKEN" || return 1
+  e2e_paso "B obtuvo data token $(e2e_corto "$E2E_DT")"
+  e2e_siscom_latest "$E2E_DT" || return 1
+  e2e_espera 200 "B lee communications/latest antes de quitar el GPS" || return 1
+  step 2 "B obtiene HTTP 200 en /devices/${E2E_DEVICE_REF}/communications/latest"
+
+  # La asignación sale de la API, nunca de un id fijo. Antes de abrir el WS:
+  # si falla no hay vigía que soltar.
+  e2e_gps_vigente || return 1
+  if ! e2e_es_uuid "$E2E_ASIGNACION_ID" || ! [[ "$E2E_GPS_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    e2e_falla "la unidad ${E2E_UNIT_ID} no tiene una asignación de GPS vigente en GET /unit-devices"
+    return 1
+  fi
+
+  # 3. B abre el WS.
+  e2e_abre_ws_de_b || return 1
+
+  # 4. A desasigna el GPS; el share sigue activo. La trap va antes del DELETE,
+  #    y la marca también: el delta es una cota superior del real.
+  E2E_GPS_QUITADO=$E2E_GPS_ID
+  trap e2e_gps_rescate EXIT
+  step 4 "A desasigna el GPS de la unidad compartida (DELETE /unit-devices/${E2E_ASIGNACION_ID})"
+  t_quita=${E2E_PASO_MS[4]}
+  e2e_admin DELETE "/unit-devices/${E2E_ASIGNACION_ID}" "$E2E_A_TOKEN" ||
+    { e2e_suelta_ws; return 1; }
+  e2e_espera 200 "A desasigna el GPS" || { e2e_suelta_ws; return 1; }
+  e2e_paso "DELETE respondió 200 (el share ${E2E_SHARE_ID} no se pausó)"
+
+  # 5. 401 y cierre 1008 en ≤10 s.
+  e2e_mide_corte desasignación "$t_quita" || rc=1
+
+  # 6. Renovar el token no devuelve el acceso, aunque el share siga activo.
+  e2e_data_token "$E2E_B_TOKEN" || return 1
+  e2e_siscom_latest "$E2E_DT" || return 1
+  if [[ "$E2E_CODE" =~ ^40[13]$ ]]; then
+    step 6 "✅ B renovó su data token y siscom-api responde ${E2E_CODE} para ${E2E_DEVICE_REF}"
+  else
+    e2e_falla "siscom-api con el token nuevo de B: se esperaba 401 o 403 y llegó ${E2E_CODE}: ${E2E_BODY:0:300}"
+    rc=1
+  fi
+  return "$rc"
+}
+
 # Rama interna: corre bajo el techo de cmd_e2e_pause. No invocar a mano.
 cmd_e2e_pause_run() {
   local caso=${1:?caso}
@@ -1038,7 +1206,7 @@ e2e_corre_caso() {
 }
 
 # e2e_pause_casos CASO: despacha el caso (requiere e2e_setup). `todos` corre
-# corte, extension y valkey-caido en ese orden sobre el mismo team y share
+# corte, extension, valkey-caido y reasignar-gps en ese orden sobre el mismo team y share
 # (cada caso reanuda el share que dejó pausado el anterior) y se detiene en el
 # primero que falle.
 e2e_pause_casos() {
@@ -1046,11 +1214,13 @@ e2e_pause_casos() {
     corte) e2e_corre_caso corte e2e_case_pause ;;
     extension) e2e_corre_caso extension e2e_case_extension ;;
     valkey-caido) e2e_corre_caso valkey-caido e2e_case_valkey_down ;;
+    reasignar-gps) e2e_corre_caso reasignar-gps e2e_case_reasignar_gps ;;
     todos)
       e2e_corre_caso corte e2e_case_pause &&
         e2e_corre_caso extension e2e_case_extension &&
-        e2e_corre_caso valkey-caido e2e_case_valkey_down || return 1
-      e2e_paso "✅ e2e-pause todos: pasan los tres casos"
+        e2e_corre_caso valkey-caido e2e_case_valkey_down &&
+        e2e_corre_caso reasignar-gps e2e_case_reasignar_gps || return 1
+      e2e_paso "✅ e2e-pause todos: pasan los cuatro casos"
       ;;
     *)
       echo "❌ e2e-pause: caso desconocido '$1'" >&2
@@ -1072,5 +1242,5 @@ case "${1:-}" in
   ps) dc ps ;;
   e2e-pause) shift; cmd_e2e_pause "$@" ;;
   _e2e-pause-run) shift; cmd_e2e_pause_run "$@" ;;
-  *) sed -n '3,16p' "${BASH_SOURCE[0]##*/}"; exit 2 ;;
+  *) sed -n '3,17p' "${BASH_SOURCE[0]##*/}"; exit 2 ;;
 esac

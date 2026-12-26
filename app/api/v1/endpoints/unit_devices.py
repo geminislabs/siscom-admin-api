@@ -365,10 +365,13 @@ def delete_unit_device(
 
     db.commit()
 
-    # El dispositivo ya no pertenece a esta unidad, así que los enlaces de
-    # ubicación compartidos de la unidad apuntan a algo que ya no le corresponde.
-    # Se apagan de inmediato en vez de esperar a que caduquen: si el dispositivo
-    # se reasigna a otra organización, ese enlace cruzaría la frontera.
+    # Solo enlaces públicos de ubicación (`ScopePurpose.SHARE`): apuntan a un
+    # dispositivo que ya no es de esta unidad. Se apagan de inmediato en vez de
+    # esperar a que caduquen: si el dispositivo se reasigna a otra organización,
+    # ese enlace cruzaría la frontera.
+    # Los viewers de shares de Teams NO se revocan aquí: el cierre del
+    # `UnitDevice` los encola en `revocation_outbox` dentro de la transacción y
+    # el `after_commit` los revoca (`session_revocation`, `unit_device_changed`).
     revoke_shares_for_unit_best_effort(store, assignment.unit_id)
 
     return {

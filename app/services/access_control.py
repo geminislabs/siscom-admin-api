@@ -434,10 +434,18 @@ def _device_grants(
     concesiones: Dict[UUID, Tuple[TimeWindow, ...]],
     access: str,
 ) -> Dict[UUID, Grant]:
-    """Dispositivos de esas unidades, con su ventana recortada a la concesión."""
+    """
+    Dispositivos de esas unidades, con su ventana recortada a la concesión.
+
+    Por derecho propio entran también los que ya salieron de la unidad, con la
+    ventana cerrada (el histórico). Por `shared`, solo los que están **hoy**
+    (NEXUS-S3-BLK-02): se comparte la unidad, no los GPS que tuvo, y uno
+    retirado puede estar ya en otra unidad, organización o marca. Dejarlo con
+    la ventana cerrada seguiría entregando su referencia y su IMEI al viewer.
+    """
     if not concesiones:
         return {}
-    rows = (
+    query = (
         db.query(
             Device.device_ref,
             Device.device_id,
@@ -447,8 +455,10 @@ def _device_grants(
         )
         .join(UnitDevice, UnitDevice.device_id == Device.device_id)
         .filter(UnitDevice.unit_id.in_(list(concesiones)))
-        .all()
     )
+    if access == ACCESS_SHARED:
+        query = query.filter(UnitDevice.unassigned_at.is_(None))
+    rows = query.all()
 
     por_ref: Dict[UUID, List[TimeWindow]] = defaultdict(list)
     id_por_ref: Dict[UUID, str] = {}
@@ -515,7 +525,8 @@ def accessible_refs(
 
     COMPARTIDO (NEXUS-S3-04): con `subject.viewer_id`, se añaden las unidades
     que otros miembros le comparten hoy por sus teams (`shared_unit_windows`),
-    con `access: shared` y la vigencia del permiso como ventana. Lo propio
+    con `access: shared` y la vigencia del permiso como ventana, y de sus
+    dispositivos solo los asignados hoy (`_device_grants`). Lo propio
     **gana siempre**: una unidad o un dispositivo que el sujeto ya ve por
     derecho propio conserva `access: full` y su ventana, y lo compartido no se
     le suma — ni lo degrada a `shared` ni le ensancha la ventana.
