@@ -313,6 +313,46 @@ def test_accept_invite_creates_member(
     assert member is not None
 
 
+def test_aceptar_invitacion_no_comparte_nada(
+    authenticated_client,
+    test_organization_data,
+    db_session,
+    test_user_data,
+    mock_kafka_producer,
+):
+    """Aviso de privacidad (NEXUS-S3-10, punto b): entrar a un team no comparte
+    nada. Tras aceptar, GET /teams/{id}/shares sale vacío para el nuevo miembro
+    y para el OWNER, y no hay filas en team_shares del team."""
+    team_id = _create_team(authenticated_client)
+    invite = _create_invite(authenticated_client, team_id)
+
+    new_user = User(
+        id=uuid4(),
+        default_organization_id=test_organization_data.id,
+        cognito_sub="invite-no-share-sub",
+        email="invitenoshare@test.com",
+        full_name="Invite No Share User",
+    )
+    db_session.add(new_user)
+    db_session.commit()
+
+    _override_current_user(new_user)
+    res = authenticated_client.post(f"/api/v1/invites/{invite['token']}/accept")
+    assert res.status_code == status.HTTP_201_CREATED, res.text
+
+    shares_res = authenticated_client.get(f"/api/v1/teams/{team_id}/shares")
+    assert shares_res.status_code == status.HTTP_200_OK, shares_res.text
+    assert shares_res.json()["data"] == []
+
+    _override_current_user(test_user_data)
+    shares_res = authenticated_client.get(f"/api/v1/teams/{team_id}/shares")
+    assert shares_res.status_code == status.HTTP_200_OK, shares_res.text
+    assert shares_res.json()["data"] == []
+
+    db_session.expire_all()
+    assert db_session.query(TeamShare).filter(TeamShare.team_id == team_id).count() == 0
+
+
 def test_accept_invite_already_member(
     authenticated_client, test_organization_data, mock_kafka_producer
 ):
