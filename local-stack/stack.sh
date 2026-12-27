@@ -387,15 +387,19 @@ e2e_setup() {
 
   e2e_paso "preparación: login de A (a@teams.example.com)"
   sesion=$(login a@teams.example.com) || { e2e_falla "login de A no conectó con 127.0.0.1:${ADMIN_PORT}"; return 1; }
-  E2E_A_TOKEN=$(printf '%s' "$sesion" | json 'd["access_token"]' 2>/dev/null) &&
-    E2E_A_USER=$(printf '%s' "$sesion" | json 'd["user"]["id"]' 2>/dev/null) ||
-    { e2e_falla "login de A sin access_token: ${sesion:0:300}"; return 1; }
+  if ! E2E_A_TOKEN=$(printf '%s' "$sesion" | json 'd["access_token"]' 2>/dev/null) ||
+    ! E2E_A_USER=$(printf '%s' "$sesion" | json 'd["user"]["id"]' 2>/dev/null); then
+    e2e_falla "login de A sin access_token: ${sesion:0:300}"
+    return 1
+  fi
 
   e2e_paso "preparación: login de B (b@teams.example.com)"
   sesion=$(login b@teams.example.com) || { e2e_falla "login de B no conectó con 127.0.0.1:${ADMIN_PORT}"; return 1; }
-  E2E_B_TOKEN=$(printf '%s' "$sesion" | json 'd["access_token"]' 2>/dev/null) &&
-    E2E_B_USER=$(printf '%s' "$sesion" | json 'd["user"]["id"]' 2>/dev/null) ||
-    { e2e_falla "login de B sin access_token: ${sesion:0:300}"; return 1; }
+  if ! E2E_B_TOKEN=$(printf '%s' "$sesion" | json 'd["access_token"]' 2>/dev/null) ||
+    ! E2E_B_USER=$(printf '%s' "$sesion" | json 'd["user"]["id"]' 2>/dev/null); then
+    e2e_falla "login de B sin access_token: ${sesion:0:300}"
+    return 1
+  fi
 
   sello=$(perl -MTime::HiRes=time -MPOSIX=strftime -e \
     '$t=time; printf "%s%03d", strftime("%Y%m%dT%H%M%S", gmtime $t), ($t-int $t)*1000')
