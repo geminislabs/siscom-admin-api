@@ -25,6 +25,9 @@ la tabla nuevas. Para revertir también el esquema, corre `alembic downgrade
 
 ### Security
 
+- `filelock` 4.2.10 → 4.3.0 (30 avisos de pip-audit, entre ellos `CVE-2026-144405`).
+- Riesgo aceptado: `Pillow` 13.0.0 (`CVE-2026-137940`), sin versión corregida y sin uso de
+  `ImageMath` en este servicio. Ver «Riesgos aceptados» en `docs/security/threat-model.md`.
 - Aislamiento de tenant en Teams (NEXUS-S2-01). `TeamService.require_same_account` compara la
   cuenta de la organización activa del usuario con `team.account_id` y responde
   `403 TENANT_MISMATCH` si no coinciden. Se aplica a:

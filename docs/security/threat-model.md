@@ -108,7 +108,16 @@ esta sección porque la decisión estaba repartida entre la configuración de do
 escáneres y no en ningún sitio legible: quien viera la alerta por tercera vez
 volvía a investigarla desde cero.
 
-Hoy no hay ninguno abierto.
+**Pillow 13.0.0 — `CVE-2026-137940` / `GHSA-rr9w-vmjp-9cg9`** (abierto el 27/12/2026).
+Sin versión corregida al abrirlo. Los operadores de división y módulo enteros de
+`PIL.ImageMath` no protegen `INT32_MIN / -1`, y una TIFF manipulada puede tumbar
+el proceso. **Por qué no aplica:** el código de la aplicación no importa Pillow;
+llega solo como dependencia de `fpdf2`, que `app/services/receipt_pdf.py` usa
+para recibos sin imágenes, y ni la aplicación ni `fpdf2` usan `ImageMath`.
+`tests/test_riesgo_pillow_imagemath.py` falla si algo en `app/` empieza a usar
+`ImageMath` o a abrir imágenes con Pillow. Se quita la excepción, en
+`scripts/pip-audit-scan.sh` y en `osv-scanner.toml`, en cuanto Pillow publique
+el arreglo.
 
 **Al revisar esta lista**: una excepción deja de ser válida en cuanto cambia el
 uso del que depende su «por qué no aplica». Cada entrada tiene que decir cuál es

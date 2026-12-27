@@ -8,3 +8,12 @@ name = "pip"
 ecosystem = "PyPI"
 vulnerability.ignore = true
 reason = "pip is not pinned in requirements.txt; false positive from pip-* tooling packages"
+
+# Riesgo aceptado el 27/12/2026; razonamiento en docs/security/threat-model.md.
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+reason = "Pillow 13.0.0 sin versión corregida; crash en PIL.ImageMath div/mod, que nada usa (Pillow solo llega por fpdf2, recibos sin imágenes). Lo fija tests/test_riesgo_pillow_imagemath.py."
+
+[[IgnoredVulns]]
+id = "CVE-2026-137940"
+reason = "Alias de GHSA-rr9w-vmjp-9cg9; ver arriba."
