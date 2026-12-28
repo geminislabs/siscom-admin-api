@@ -210,3 +210,32 @@ def test_el_reset_de_tests_olvida_los_instrumentos_cacheados():
     reset_telemetry_for_tests()
 
     assert metrics_mod._counters == {}
+
+
+def test_revocation_marker_failed_cuenta_solo_por_reason_y_es_fail_open(
+    monkeypatch,
+):
+    from app.observability import metrics as metrics_mod
+
+    llamadas = []
+
+    class _Contador:
+        def add(self, valor, atributos):
+            llamadas.append((valor, atributos))
+
+    creados = []
+
+    def _get(name, kind, description):
+        creados.append((name, kind))
+        return _Contador()
+
+    monkeypatch.setattr(metrics_mod, "_get", _get)
+    metrics_mod.record_revocation_marker_failed("revoked")
+    assert creados == [("revocation_marker_failed", "counter")]
+    assert llamadas == [(1, {"reason": "revoked"})]
+
+    def _roto(*_a, **_k):
+        raise RuntimeError("sin MeterProvider")
+
+    monkeypatch.setattr(metrics_mod, "_get", _roto)
+    metrics_mod.record_revocation_marker_failed("paused")  # no propaga

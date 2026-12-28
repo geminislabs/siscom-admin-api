@@ -344,6 +344,21 @@ def _el_arranque_no_marca_a_kafka():
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _el_arranque_no_vacia_el_outbox():
+    """El `lifespan` vacía `revocation_outbox` sin filtro (NEXUS-S3-05f) contra
+    el engine global y el store de Valkey real. `client` levanta el lifespan
+    en cada test: sin este parche, cada uno abriría una conexión fuera del
+    harness y podría tocar filas confirmadas por otro test (p. ej. el de
+    concurrencia). La función se prueba directamente, con el bind del test,
+    en `tests/test_revocation_outbox_arranque.py`.
+
+    Se parchea en `app.main` por lo mismo que `check_kafka_accessibility`.
+    """
+    with patch("app.main.vaciar_al_arrancar", return_value=None):
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _el_plano_de_control_no_marca_a_kafka():
     """Los eventos de control no salen por `dependency_overrides`: los emite el
     ORM al confirmar (`app/services/messaging/control_plane.py`). Mismo
@@ -386,7 +401,7 @@ def eventos_de_control():
 class _GrabadorDeRevocaciones(list):
     """Store que anota a quién se le revocó la sesión en vez de hablar con Valkey."""
 
-    def revoke_all_for_subject(self, subject_id, purpose=None):
+    def revoke_all_for_subject(self, subject_id, purpose=None, *, mark_revoked=None):
         self.append(subject_id)
         return []
 

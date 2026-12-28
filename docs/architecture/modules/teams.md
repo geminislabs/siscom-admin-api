@@ -37,6 +37,7 @@ la nota más importante de este documento.
 | `members` | `016_team_core` | Pertenencia y rol (`OWNER`/`ADMIN`/`MEMBER`/`EMPLOYEE`/`DEPENDENT`/`VIEWER`/`EMERGENCY_CONTACT`/`GUEST`) |
 | `visibility_rules` | `016_team_core` | Quién (`subject_role`) es visible para quién (`viewer_role`), con `access_mode` (`ALWAYS`/`EMERGENCY_ONLY`) y ventanas horarias opcionales (`schedule`, JSONB) |
 | `invites` | `017_team_invites` | Invitaciones por link: token de 256 bits, solo se persiste el SHA-256, `expires_at`, `max_uses`, `used_count` |
+| `team_shares` | `048_team_shares_y_vigencias` | Qué comparte cada miembro (`source_type` `vehicle`/`none`, `unit_id`, `expires_at`, `status` `active`/`paused`/`revoked`). Reglas de derechos en `app/services/team_share_service.py`. La misma migración añade `members.expires_at` e `invites.membership_expires_at` (vigencia de la membresía, independiente de la del token) |
 | `emergency_events` | `016_team_core` | Activación/resolución/cancelación de una emergencia dentro de un team |
 
 ### 🔹 Kafka (producer) — tópico `team-rules-updates`
@@ -51,13 +52,13 @@ invites, visibility rules y emergency events comparten el mismo tópico.
 ```json
 {
   "event_id": "uuid",
-  "event_type": "TEAM_MEMBER_ADDED",
+  "event_type": "TEAM_MEMBER_JOINED",
   "team_id": "uuid",
   "account_id": "uuid",
   "actor_user_id": "uuid",
   "occurred_at": "2026-09-30T12:00:00Z",
   "version": 1,
-  "payload": { "member_id": "uuid", "user_id": "uuid", "role": "MEMBER" }
+  "payload": { "member_id": "uuid", "user_id": "uuid", "role": "MEMBER", "via": "invite" }
 }
 ```
 
@@ -66,7 +67,8 @@ invites, visibility rules y emergency events comparten el mismo tópico.
 | Origen | Eventos |
 |--------|---------|
 | Team | `TEAM_CREATED`, `TEAM_UPDATED`, `TEAM_SUSPENDED`, `TEAM_ACTIVATED`, `TEAM_EXPIRED`, `TEAM_DELETED` |
-| Members | `TEAM_MEMBER_ADDED`, `TEAM_MEMBER_UPDATED`, `TEAM_MEMBER_REMOVED`, `TEAM_MEMBER_JOINED` (al aceptar una invitación) |
+| Members | `TEAM_MEMBER_UPDATED`, `TEAM_MEMBER_REMOVED`, `TEAM_MEMBER_JOINED` (al aceptar una invitación) |
+| Shares | `TEAM_SHARE_CREATED`, `TEAM_SHARE_UPDATED` |
 | Invites | `TEAM_INVITE_CREATED`, `TEAM_INVITE_REVOKED` |
 | Visibility rules | `VISIBILITY_RULE_CREATED`, `VISIBILITY_RULE_UPDATED`, `VISIBILITY_RULE_DELETED` |
 | Emergency events | `EMERGENCY_STARTED`, `EMERGENCY_RESOLVED`, `EMERGENCY_CANCELLED` |
@@ -85,28 +87,31 @@ de este mismo repo**: ver la sección de abajo.
 ```
 1. Resuelve account_id desde la organización del usuario actual
    (Organization.account_id, con fallback a organization_id si la fila
-   no existe — mismo patrón que usa add_member, ver abajo)
+   no existe — mismo patrón que TeamService.resolve_account_id)
 2. Crea el team, con el creador como OWNER en la misma transacción
 3. Siembra las visibility_rules default según el tipo de team
    (FAMILY/FRIENDS/WORKFORCE/EMERGENCY/TRAVEL)
 4. Publica TEAM_CREATED
 ```
 
-### Agregar un miembro (`POST /teams/{id}/members`)
+### Agregar un miembro — solo por invitación
 
-```
-1. Exige que quien llama sea OWNER o ADMIN del team (require_role)
-2. Valida que el usuario a agregar pertenezca a la misma cuenta que el
-   team (TeamService.resolve_account_id) — arreglado el 30/09/2026, antes
-   aceptaba cualquier users.id del sistema
-3. Valida que no sea ya miembro, y que sólo un OWNER agregue a otro OWNER
-4. Crea la membresía, con joined_at = ahora (sin invitación de por medio)
-5. Publica TEAM_MEMBER_ADDED
-```
+`POST /teams/{id}/members` (alta directa por un OWNER/ADMIN, sin
+consentimiento del agregado) **se eliminó en NEXUS-S2-01**. La única puerta
+de entrada es el flujo de invites de abajo.
 
-**Nota abierta:** este alta es unilateral — a diferencia del flujo de
-invites (abajo), la persona agregada no confirma nada. Ver
-[Consideraciones](#️-consideraciones).
+### Aislamiento de tenant
+
+`TeamService.require_same_account(db, team, user)` compara la cuenta de la
+organización activa del usuario (`resolve_account_id`) con `team.account_id`
+y responde `403 TENANT_MISMATCH` si difieren. Se aplica en:
+
+- `accept_invite` y `create_invite` (`TeamInviteService`).
+- `TeamService.require_role_in_tenant`, por donde pasan todas las
+  operaciones OWNER/ADMIN de `teams.py` (estado del team, invites, roles,
+  reglas de visibilidad).
+- `PATCH /members/{id}` sobre el miembro destino: un miembro de otra cuenta
+  (dato previo al 30/09) no recibe permisos; solo se le puede remover.
 
 ### Invitar por link (`POST /teams/{id}/invites` → `POST /team-invites/{token}/accept`)
 
@@ -117,7 +122,9 @@ invites (abajo), la persona agregada no confirma nada. Ver
    sin autenticación) y decide aceptar
 3. accept_invite toma un SELECT ... FOR UPDATE sobre la invitación, así
    que el contador de usos no tiene carrera
-4. Crea la membresía y publica TEAM_MEMBER_JOINED
+4. Exige que quien acepta sea de la misma cuenta que el team (403
+   TENANT_MISMATCH, sin consumir la invitación)
+5. Crea la membresía y publica TEAM_MEMBER_JOINED
 ```
 
 ### Emergencia (`POST /emergency-events`, `/resolve`, `/cancel`)
@@ -162,10 +169,9 @@ un team, invitar, agregar miembros, declarar reglas, disparar una
 emergencia— es **puramente declarativo**. Ningún viewer ve la ubicación de
 ningún subject por estar en el mismo team, consienta o no, porque nada
 consulta `visibility_rules` para decidir qué devuelve un data token. El
-hallazgo de que `add_member` no pide consentimiento (documentado en
-`docs/security/threat-model.md`, sección de módulos sensibles) tiene por
-eso **impacto real cero hoy** — se vuelve relevante el día que se conecte
-el enforcement.
+alta directa sin consentimiento (`add_member`) ya se eliminó, así que
+cuando se conecte el enforcement toda membresía nueva habrá sido aceptada
+por la propia persona.
 
 ### Qué haría falta para que esto exista de verdad
 
@@ -188,11 +194,9 @@ Tres piezas, en el orden en que una depende de la anterior:
    acorte exactamente cuando una ventana horaria de `schedule` cierra o
    abre — el mecanismo (`compute_expiry`) ya existe y espera este dato.
 
-Recién con las tres piezas tiene sentido resolver el consentimiento de
-`add_member`: hoy sería arreglar un problema que no tiene ningún efecto
-observable, y la forma correcta de resolverlo (¿la persona agregada debe
-confirmar? ¿debe poder ver quién la agregó y a qué la expone?) depende de
-cómo termine luciendo el enforcement real.
+Queda abierto, para cuando exista el enforcement, si la invitación debe
+mostrar a la persona a qué reglas de visibilidad la expone antes de
+aceptar.
 
 ---
 

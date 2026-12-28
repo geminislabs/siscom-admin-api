@@ -94,7 +94,8 @@ defecto). Ver [Identidad y marca](../architecture/identidad-y-marca.md).
 - `app/utils/paseto_token.py` — emisión/validación de tokens internos
 - `app/services/gateways/` y `app/api/v1/endpoints/stripe_billing.py` — pagos
 - `app/services/messaging/kafka_producer.py` — eventos Kafka
-- `app/services/team_service.py` — membresía de teams; controla quién comparte ubicación con quién vía `TeamVisibilityRule`. `add_member` (alta directa por un ADMIN/OWNER) valida desde el 30/09 que el usuario agregado pertenezca a la misma cuenta que el team, pero sigue sin pedir consentimiento del agregado — a diferencia de `TeamInvite`, que sí exige que la persona redima un token. Si esa membresía unilateral basta para que otro miembro vea su ubicación depende de las reglas de visibilidad que el team ya tenga activas al momento del alta.
+- `app/services/team_service.py` — membresía de teams; controla quién comparte ubicación con quién vía `TeamVisibilityRule`. El alta directa (`POST /teams/{id}/members`, `add_member`) se eliminó en NEXUS-S2-01: solo se entra redimiendo un `TeamInvite` con la sesión propia. `TeamService.require_same_account` ata invitaciones y permisos de gestión a la cuenta (marca) del team y responde `403 TENANT_MISMATCH` ante cualquier cruce. Las membresías cruzadas creadas antes del 30/09 pueden seguir existiendo: no reciben permisos y solo pueden removerse.
+- `app/services/team_share_service.py` — qué fuente (vehículo) expone cada miembro a un team (`team.team_shares`). Solo el propio miembro comparte, y un `vehicle` exige ser `owner` (maestro) de la organización dueña de la unidad: tenerla asignada no basta (`403 VEHICLE_SHARE_REQUIRES_ORG_OWNER`). Una unidad de otra cuenta responde `404`, igual que una inexistente, para no filtrar su existencia. OWNER/ADMIN del team solo pueden pausar o revocar. La vigencia efectiva es la menor entre la del share y la de la membresía (`members.expires_at`). Igual que `visibility_rules`, hoy es declarativo: ningún data token lo consulta todavía.
 
 ## Reporting
 
@@ -107,7 +108,16 @@ esta sección porque la decisión estaba repartida entre la configuración de do
 escáneres y no en ningún sitio legible: quien viera la alerta por tercera vez
 volvía a investigarla desde cero.
 
-Hoy no hay ninguno abierto.
+**Pillow 13.0.0 — `CVE-2026-137940` / `GHSA-rr9w-vmjp-9cg9`** (abierto el 27/12/2026).
+Sin versión corregida al abrirlo. Los operadores de división y módulo enteros de
+`PIL.ImageMath` no protegen `INT32_MIN / -1`, y una TIFF manipulada puede tumbar
+el proceso. **Por qué no aplica:** el código de la aplicación no importa Pillow;
+llega solo como dependencia de `fpdf2`, que `app/services/receipt_pdf.py` usa
+para recibos sin imágenes, y ni la aplicación ni `fpdf2` usan `ImageMath`.
+`tests/test_riesgo_pillow_imagemath.py` falla si algo en `app/` empieza a usar
+`ImageMath` o a abrir imágenes con Pillow. Se quita la excepción, en
+`scripts/pip-audit-scan.sh` y en `osv-scanner.toml`, en cuanto Pillow publique
+el arreglo.
 
 **Al revisar esta lista**: una excepción deja de ser válida en cuanto cambia el
 uso del que depende su «por qué no aplica». Cada entrada tiene que decir cuál es

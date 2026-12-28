@@ -7,9 +7,9 @@ from enum import Enum
 from typing import Any, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.utils.datetime import utcnow
+from app.utils.datetime import as_naive_utc, utcnow
 
 
 class TeamType(str, Enum):
@@ -133,19 +133,38 @@ class TeamStatusOut(BaseModel):
     status: TeamStatus
 
 
-class TeamMemberCreate(BaseModel):
-    """Schema para agregar un miembro."""
-
-    user_id: UUID
-    role: TeamRole = Field(default=TeamRole.MEMBER)
-    metadata: dict[str, Any] = Field(default_factory=dict)
+def _future_naive_utc(v: Optional[datetime], campo: str) -> Optional[datetime]:
+    """Normaliza a UTC naive (como `utcnow()`) y exige que sea futura."""
+    if v is None:
+        return None
+    v_naive = as_naive_utc(v)
+    if v_naive <= utcnow():
+        raise ValueError(f"{campo} debe ser una fecha futura")
+    return v_naive
 
 
 class TeamMemberUpdate(BaseModel):
-    """Schema para actualizar un miembro."""
+    """Schema para actualizar un miembro.
+
+    `expires_at` mueve el reloj de la membresía sin tocar la invitación. Para
+    quitar la caducidad, enviar `clear_expires_at: true`.
+    """
 
     role: Optional[TeamRole] = None
     metadata: Optional[dict[str, Any]] = None
+    expires_at: Optional[datetime] = None
+    clear_expires_at: bool = False
+
+    @field_validator("expires_at")
+    @classmethod
+    def expires_at_must_be_future(cls, v: Optional[datetime]) -> Optional[datetime]:
+        return _future_naive_utc(v, "expires_at")
+
+    @model_validator(mode="after")
+    def no_set_and_clear(self) -> "TeamMemberUpdate":
+        if self.expires_at is not None and self.clear_expires_at:
+            raise ValueError("expires_at y clear_expires_at son excluyentes")
+        return self
 
 
 class TeamMemberOut(BaseModel):
@@ -157,6 +176,7 @@ class TeamMemberOut(BaseModel):
     display_name: Optional[str] = None
     role: TeamRole
     joined_at: datetime
+    expires_at: Optional[datetime] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     class Config:
@@ -267,8 +287,18 @@ class TeamInviteCreate(BaseModel):
     invite_method: InviteMethod
     invited_role: TeamRole = Field(default=TeamRole.MEMBER)
     expires_at: datetime
+    # Vigencia de la membresía concedida; independiente de `expires_at` (la
+    # del token). NULL = membresía sin caducidad.
+    membership_expires_at: Optional[datetime] = None
     max_uses: int = Field(default=1, ge=1)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("membership_expires_at")
+    @classmethod
+    def membership_expires_at_must_be_future(
+        cls, v: Optional[datetime]
+    ) -> Optional[datetime]:
+        return _future_naive_utc(v, "membership_expires_at")
 
     @field_validator("expires_at")
     @classmethod
@@ -289,6 +319,7 @@ class TeamInviteOut(BaseModel):
     invite_method: InviteMethod
     invited_role: TeamRole
     expires_at: datetime
+    membership_expires_at: Optional[datetime] = None
     max_uses: int
     used_count: int
     is_active: bool
@@ -329,3 +360,154 @@ class InviteAcceptOut(BaseModel):
     team_id: UUID
     member_id: UUID
     role: TeamRole
+
+
+# --- Team shares (NEXUS-S2-02) ---
+
+
+class ShareSourceType(str, Enum):
+    VEHICLE = "vehicle"
+    NONE = "none"
+
+
+class ShareStatus(str, Enum):
+    ACTIVE = "active"
+    PAUSED = "paused"
+    REVOKED = "revoked"
+
+
+class TeamShareCreate(BaseModel):
+    """Lo que un miembro comparte con el team."""
+
+    source_type: ShareSourceType
+    unit_id: Optional[UUID] = None
+    expires_at: Optional[datetime] = None
+
+    @field_validator("expires_at")
+    @classmethod
+    def expires_at_must_be_future(cls, v: Optional[datetime]) -> Optional[datetime]:
+        return _future_naive_utc(v, "expires_at")
+
+    @model_validator(mode="after")
+    def unit_matches_source(self) -> "TeamShareCreate":
+        if self.source_type == ShareSourceType.VEHICLE and self.unit_id is None:
+            raise ValueError("source_type=vehicle requiere unit_id")
+        if self.source_type == ShareSourceType.NONE and self.unit_id is not None:
+            raise ValueError("source_type=none no admite unit_id")
+        return self
+
+
+class TeamShareUpdate(BaseModel):
+    """Cambia estado o vigencia de un compartir. La fuente no se edita:
+    para compartir otra unidad se revoca y se crea uno nuevo."""
+
+    status: Optional[ShareStatus] = None
+    expires_at: Optional[datetime] = None
+    clear_expires_at: bool = False
+
+    @field_validator("expires_at")
+    @classmethod
+    def expires_at_must_be_future(cls, v: Optional[datetime]) -> Optional[datetime]:
+        return _future_naive_utc(v, "expires_at")
+
+    @model_validator(mode="after")
+    def no_set_and_clear(self) -> "TeamShareUpdate":
+        if self.expires_at is not None and self.clear_expires_at:
+            raise ValueError("expires_at y clear_expires_at son excluyentes")
+        return self
+
+
+class TeamShareOut(BaseModel):
+    """Un compartir, con su vigencia efectiva.
+
+    `effective_expires_at` es la menor entre la vigencia del team, la de la
+    membresía y la del compartir (reloj de tres niveles); `remaining_seconds`
+    es lo que le queda (`None` sin límite, `0` si ya venció) e `is_effective`
+    dice si hoy el team recibe esta fuente.
+
+    Referencias de la unidad compartida (NEXUS-S3-BLK-01, DEC-5EEBDF):
+    `unit_ref`, `device_ref`, `unit_name` y `plate` son opcionales y `None`
+    por defecto. Se calculan para el usuario que hace la petición y solo se
+    llenan si se cumplen TODAS:
+
+    - `source_type` es `vehicle` e `is_effective` es `True`;
+    - la unidad está en el alcance del usuario calculado con la MISMA función
+      que alimenta su data token (`accessible_refs` de
+      `app/services/access_control.py`); `device_ref` además debe estar entre
+      los devices de ese alcance (si no, va `None` aunque los otros tres se
+      llenen).
+
+    Invariante: lo que devuelve la respuesta ⊆ lo que concede el data token del
+    mismo usuario en el mismo instante. Shares pausados, revocados o vencidos
+    se listan igual, con los cuatro campos en `None`. `device_ref` es el del
+    dispositivo asignado hoy a la unidad (`unit_devices.unassigned_at IS
+    NULL`, el más reciente). Nunca se expone el `device_id` (IMEI), ni
+    `organization_id` ni `account_id`.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "id": "a1b2c3d4-e89b-12d3-a456-426614174000",
+                "team_id": "b2c3d4e5-e89b-12d3-a456-426614174000",
+                "member_id": "c3d4e5f6-e89b-12d3-a456-426614174000",
+                "user_id": "d4e5f6a7-e89b-12d3-a456-426614174000",
+                "source_type": "vehicle",
+                "unit_id": "def45678-e89b-12d3-a456-426614174000",
+                "status": "active",
+                "expires_at": None,
+                "membership_expires_at": None,
+                "effective_expires_at": None,
+                "remaining_seconds": None,
+                "is_effective": True,
+                "created_at": "2026-12-01T12:00:00",
+                "updated_at": "2026-12-01T12:00:00",
+                "unit_ref": "e5f6a7b8-e89b-12d3-a456-426614174000",
+                "device_ref": "f6a7b8c9-e89b-12d3-a456-426614174000",
+                "unit_name": "Camión 01",
+                "plate": "ABC-123-D",
+            }
+        }
+    )
+
+    id: UUID
+    team_id: UUID
+    member_id: UUID
+    user_id: UUID
+    source_type: ShareSourceType
+    unit_id: Optional[UUID] = None
+    status: ShareStatus
+    expires_at: Optional[datetime] = None
+    membership_expires_at: Optional[datetime] = None
+    effective_expires_at: Optional[datetime] = None
+    remaining_seconds: Optional[int] = None
+    is_effective: bool
+    created_at: datetime
+    updated_at: datetime
+    unit_ref: Optional[UUID] = None
+    device_ref: Optional[UUID] = None
+    unit_name: Optional[str] = None
+    plate: Optional[str] = None
+
+
+class ShareableUnitOut(BaseModel):
+    """Una unidad que el usuario puede compartir hoy en el team
+    (NEXUS-S3-05e, `GET /teams/{id}/shareable-units`).
+
+    No expone `organization_id` ni ningún otro id de organización o cuenta.
+    `plate` es `None` si la unidad no tiene `vehicle_profile` o placa.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "unit_id": "def45678-e89b-12d3-a456-426614174000",
+                "name": "Camión 01",
+                "plate": "ABC-123-D",
+            }
+        }
+    )
+
+    unit_id: UUID
+    name: str
+    plate: Optional[str] = None

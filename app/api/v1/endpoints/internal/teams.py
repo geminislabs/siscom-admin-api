@@ -11,6 +11,7 @@ from app.api.deps import get_current_user_full, get_db
 from app.models.team import EmergencyEvent, Team, TeamMember, TeamVisibilityRule
 from app.models.user import User
 from app.schemas.common import DataResponse
+from app.services.team_membership_filters import active_member_filter
 from app.services.team_service import TeamService
 
 router = APIRouter()
@@ -19,10 +20,14 @@ router = APIRouter()
 def _build_team_snapshot(db: Session, team: Team) -> dict[str, Any]:
     """
     Construye un snapshot completo de un team para sincronización.
-    Incluye: team, members, visibility_rules, active_emergency_events.
+    Incluye: team, members (solo vigentes), visibility_rules, active_emergency_events.
     """
-    # Obtener miembros
-    members = db.query(TeamMember).filter(TeamMember.team_id == team.id).all()
+    # Obtener miembros vigentes
+    members = (
+        db.query(TeamMember)
+        .filter(TeamMember.team_id == team.id, active_member_filter())
+        .all()
+    )
 
     # Obtener reglas de visibilidad activas
     visibility_rules = (

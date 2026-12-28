@@ -1,0 +1,234 @@
+# Stack local para Teams (NEXUS-S3-01): Postgres, Valkey, cognito-local,
+# siscom-admin-api y siscom-api con DATA_TOKEN_ENFORCED=true.
+#
+#   ./local-stack/stack.sh up        # construye, migra, siembra y comprueba
+#   ./local-stack/stack.sh evidence  # login de A y B + última posición de A
+#
+# Aislado de lo que ya corre en la máquina:
+#   - proyecto compose propio (`name:`), así que `down` solo toca lo de aquí;
+#   - container_name con prefijo `teams-local-` (nunca reutiliza nombres ajenos);
+#   - red y volúmenes propios;
+#   - puertos altos, publicados solo en 127.0.0.1.
+#
+# Los secretos los genera stack.sh en local-stack/.env (ignorado por git).
+
+name: siscom-teams-local
+
+x-admin-env: &admin-env
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_USER: siscom
+  DB_PASSWORD: siscom
+  DB_NAME: siscom_teams
+
+  # COGNITO_ENDPOINT redirige el cliente boto3 y la URL de JWKS a cognito-local.
+  # El pool y el client tienen ids fijos: los siembra cognito/db/*.json.
+  COGNITO_ENDPOINT: http://cognito:9229
+  COGNITO_REGION: us-east-1
+  COGNITO_USER_POOL_ID: us-east-1_TeamsLocal
+  COGNITO_CLIENT_ID: teamslocalclient000000000001
+  COGNITO_CLIENT_SECRET: teamslocalsecret00000000000000000000000000000000001
+  # boto3 firma siempre aunque cognito-local no mire las credenciales.
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  AWS_REGION: us-east-1
+
+  # Sin correo real: SES apunta a un puerto cerrado y el envío falla rápido.
+  SES_ENDPOINT: http://127.0.0.1:1
+  SES_FROM_EMAIL: no-reply@teams.local.invalid
+  SES_REGION: us-east-1
+  FRONTEND_URL: http://localhost:5173
+  INVITE_BASE_URL: http://localhost:5173
+  ALLOWED_ORIGINS: '["http://localhost:5173","http://localhost:3000"]'
+
+  PASETO_SECRET_KEY: ${PASETO_SECRET_KEY:-}
+  SHARE_LOCATION_KEY_B64: ${SHARE_LOCATION_KEY_B64:-}
+  DATA_TOKEN_PRIVATE_KEY_B64: ${DATA_TOKEN_PRIVATE_KEY_B64:-}
+  DATA_TOKEN_KEY_ID: teams-local-v1
+  DATA_TOKEN_INDEX_SECRET_B64: ${DATA_TOKEN_INDEX_SECRET_B64:-}
+  VALKEY_URL: redis://dt_issuer:${VALKEY_ISSUER_PASSWORD:-}@valkey:6379/0
+
+  DEPLOY_ENV: teams-local
+  LOG_LEVEL: INFO
+
+services:
+  postgres:
+    # Mismo motor que producción (database-siscom/Dockerfile).
+    image: timescale/timescaledb:2.15.1-pg15
+    container_name: teams-local-postgres
+    environment:
+      POSTGRES_USER: siscom
+      POSTGRES_PASSWORD: siscom
+      POSTGRES_DB: siscom_teams
+    ports:
+      - "127.0.0.1:${TEAMS_PG_PORT:-55440}:5432"
+    volumes:
+      # initdb: snapshot del esquema productivo (tests/schema). Solo corre con
+      # el volumen vacío; después manda alembic (servicio `migrate`).
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+      - ../tests/schema:/schema:ro
+      - pg-data:/var/lib/postgresql/data
+    networks: [teams]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U siscom -d siscom_teams"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: teams-local-valkey
+    # Las dos ACLs de valkey-docker/valkey.conf.template: el emisor escribe
+    # dt:*, el resolvedor solo lee dt:scope:*. `default` apagado.
+    # Diferencia deliberada: el resolvedor necesita además `+exists`, porque
+    # siscom-api (scope_store.is_revoked) hace EXISTS dt:scope:<ref>:revoked;
+    # sin él cada petición con data token responde 503.
+    # Las reglas van a un aclfile: pasadas como `--user "<regla>"` valkey toma
+    # la regla entera como nombre de usuario ("Spaces not allowed").
+    entrypoint:
+      - sh
+      - -c
+      - |
+        cat >/tmp/users.acl <<EOF
+        user default off
+        user dt_issuer on >$$ISSUER_PW ~dt:* resetchannels +@read +@write +@transaction +ping -@dangerous
+        user dt_resolver on >$$RESOLVER_PW ~dt:scope:* resetchannels +hget +hgetall +exists +ping
+        EOF
+        exec valkey-server --save "" --appendonly no --aclfile /tmp/users.acl
+    ports:
+      - "127.0.0.1:${TEAMS_VALKEY_PORT:-56379}:6379"
+    networks: [teams]
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli --user dt_resolver --pass \"$$RESOLVER_PW\" --no-auth-warning ping | grep -q PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    environment:
+      ISSUER_PW: ${VALKEY_ISSUER_PASSWORD:-unset}
+      RESOLVER_PW: ${VALKEY_RESOLVER_PASSWORD:-unset}
+
+  cognito:
+    # 5.3.0: los errores llegan en `__type`, que botocore sí traduce (ver
+    # nexus-demo-environment/compose.yaml).
+    image: jagregory/cognito-local:5.3.0
+    container_name: teams-local-cognito
+    # El pool y el client se siembran con ids fijos copiando cognito/db/*.json
+    # al volumen la primera vez; los usuarios los crea seed.py por API.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        mkdir -p /app/.cognito/db
+        cp /seed/config.json /app/.cognito/config.json
+        for f in /seed/db/*.json; do
+          [ -f "/app/.cognito/db/$$(basename "$$f")" ] || cp "$$f" /app/.cognito/db/
+        done
+        exec node /app/start.js
+    volumes:
+      - ./cognito:/seed:ro
+      - cognito-data:/app/.cognito
+    ports:
+      - "127.0.0.1:${TEAMS_COGNITO_PORT:-59229}:9229"
+    networks: [teams]
+    healthcheck:
+      # 127.0.0.1: cognito-local solo escucha en IPv4.
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9229/health >/dev/null || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # Un solo uso: alembic sobre el snapshot que cargó initdb.
+  migrate:
+    build:
+      context: ..
+      dockerfile: local-stack/admin-api.Dockerfile
+    image: siscom-teams-local/admin-api:local
+    container_name: teams-local-migrate
+    environment: *admin-env
+    command: ["sh", "/app/local-stack/migrate.sh"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [teams]
+    restart: "no"
+
+  admin-api:
+    image: siscom-teams-local/admin-api:local
+    container_name: teams-local-admin-api
+    environment: *admin-env
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8090", "--log-config", "log_config.json"]
+    ports:
+      - "127.0.0.1:${TEAMS_ADMIN_API_PORT:-8090}:8090"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      valkey: {condition: service_healthy}
+      cognito: {condition: service_healthy}
+    networks: [teams]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health').read()"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+
+  # Un solo uso: usuarios A, B, C y D en Cognito y en la base. Idempotente.
+  seed:
+    image: siscom-teams-local/admin-api:local
+    container_name: teams-local-seed
+    environment: *admin-env
+    command: ["env", "PYTHONPATH=/app", "python", "local-stack/seed.py"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      cognito: {condition: service_healthy}
+    networks: [teams]
+    restart: "no"
+
+  siscom-api:
+    build:
+      context: .
+      dockerfile: siscom-api.Dockerfile
+      additional_contexts:
+        siscom: ${SISCOM_API_DIR:-../../siscom-api}
+    image: siscom-teams-local/siscom-api:local
+    container_name: teams-local-siscom-api
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USERNAME: siscom
+      DB_PASSWORD: siscom
+      DB_DATABASE: siscom_teams
+      JWT_SECRET_KEY: ${SISCOM_JWT_SECRET_KEY:-}
+      SHARE_LOCATION_KEY_B64: ${SHARE_LOCATION_KEY_B64:-}
+      ALLOWED_ORIGINS: http://localhost:5173,http://localhost:3000
+
+      # Criterio de la historia: el plano de datos EXIGE data token.
+      DATA_TOKEN_ENFORCED: "true"
+      DATA_TOKEN_PUBLIC_KEY_B64: ${DATA_TOKEN_PUBLIC_KEY_B64:-}
+      DATA_TOKEN_KEY_ID: teams-local-v1
+      DATA_TOKEN_AUDIENCE: siscom-api
+      VALKEY_URL: redis://dt_resolver:${VALKEY_RESOLVER_PASSWORD:-}@valkey:6379/0
+      # Revalidación del scope en Valkey cada 5 s: una revocación se nota en el stack local sin esperar.
+      SCOPE_REVALIDATE_SECS: "5"
+
+      # Sin Kafka en este stack: siscom-api arranca igual y lo reporta en /health.
+      KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:1
+      STATSD_ENABLED: "false"
+    ports:
+      - "127.0.0.1:${TEAMS_SISCOM_API_PORT:-8000}:8000"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      valkey: {condition: service_healthy}
+    networks: [teams]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health').read()"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+
+networks:
+  teams:
+    name: siscom-teams-local
+
+volumes:
+  pg-data:
+  cognito-data:

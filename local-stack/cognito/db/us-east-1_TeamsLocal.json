@@ -1,0 +1,9 @@
+{
+  "Options": {
+    "Id": "us-east-1_TeamsLocal",
+    "Name": "teams-local",
+    "UsernameAttributes": ["email"],
+    "AutoVerifiedAttributes": ["email"]
+  },
+  "Users": {}
+}

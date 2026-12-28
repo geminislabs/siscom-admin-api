@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Con migración.** La cabeza pasa de `047_politica_de_versiones` a
+`048_team_shares_y_vigencias` (aditiva: dos columnas nulas y una tabla nueva, sin backfill).
+
+**Rollback.** Basta redesplegar la imagen anterior, porque el código viejo ignora las columnas y
+la tabla nuevas. Para revertir también el esquema, corre `alembic downgrade
+047_politica_de_versiones` **antes** de desplegar el tag anterior. Eso borra
+`team.team_shares` y las caducidades de las membresías.
+
+### Removed
+
+- `POST /api/v1/teams/{team_id}/members` (NEXUS-S2-01). Ahora responde `405`. Quitarlo rompe el
+  contrato: quien lo usaba debe pasar a `POST /teams/{id}/invites` y luego a
+  `POST /team-invites/{token}/accept`. La invitación queda como la única forma de entrar a un team.
+  También se retiran `TeamService.add_member`, el schema `TeamMemberCreate` y el evento
+  `TEAM_MEMBER_ADDED`. Desde ahora toda alta emite `TEAM_MEMBER_JOINED`.
+
+### Security
+
+- `filelock` 4.2.10 → 4.3.0 (30 avisos de pip-audit, entre ellos `CVE-2026-144405`).
+- Riesgo aceptado: `Pillow` 13.0.0 (`CVE-2026-137940`), sin versión corregida y sin uso de
+  `ImageMath` en este servicio. Ver «Riesgos aceptados» en `docs/security/threat-model.md`.
+- Aislamiento de tenant en Teams (NEXUS-S2-01). `TeamService.require_same_account` compara la
+  cuenta de la organización activa del usuario con `team.account_id` y responde
+  `403 TENANT_MISMATCH` si no coinciden. Se aplica a:
+  - aceptar una invitación (no la consume);
+  - crear una invitación;
+  - todas las operaciones OWNER/ADMIN, que pasan por `require_role_in_tenant`: estado del team,
+    invitaciones, roles y reglas de visibilidad;
+  - eliminar el team.
+
+  A un miembro de otra cuenta que ya existía antes del cambio no se le pueden dar permisos
+  (`PATCH` responde `403`); solo se le puede remover.
+
+### Added
+
+- Fuentes compartidas por miembro (NEXUS-S2-02): `GET /teams/{id}/shares`,
+  `POST /teams/{id}/members/{member_id}/shares` y `PATCH /teams/{id}/shares/{share_id}`, sobre la
+  tabla `team.team_shares`. Un share puede ser `vehicle` o `none`, pasa por los estados
+  `active`, `paused` y `revoked` (este último es terminal) y tiene su propia vigencia.
+- Vigencia de la membresía: `invites.membership_expires_at` se copia a `members.expires_at` al
+  aceptar, y luego se ajusta con `PATCH /members/{id}` (`expires_at` / `clear_expires_at`).
+- Reloj de tres niveles en shares (NEXUS-S3-02): la vigencia efectiva es la menor entre
+  `teams.expires_at`, `members.expires_at` y `team_shares.expires_at` (`NULL` = sin límite;
+  `now >= expires_at` = vencido). `GET /teams/{id}/shares` agrega `remaining_seconds`
+  (`null` sin límite, `0` vencido). Una membresía vencida cuenta como no-miembro
+  (`403 MEMBERSHIP_EXPIRED`) y compartir en un team vencido responde `400 TEAM_EXPIRED`,
+  aunque el team siga en `ACTIVE`.
+- Unidades compartidas en el alcance del data token (NEXUS-S3-04): al emitir, el scope
+  (`dt:scope:<ref>:{dev,unit}`) incluye las unidades que **otros** miembros comparten hoy
+  con el usuario por sus teams, con `"access": "shared"` y como ventana `[desde, vence)`
+  (`desde` = el más tardío entre la creación del share y la entrada del viewer al team;
+  `vence` = la vigencia efectiva del reloj de tres niveles, evaluada en el instante de la
+  firma). Lo propio gana siempre: una unidad que el usuario ya ve conserva `access: full`
+  y su ventana. Lo que no es compartido se escribe byte a byte igual que antes (`access`
+  ausente equivale a `full`). Sin migración.
+
+### Fixed
+
+- `POST /teams/{id}/expire` y `/activate` respondían 500 con `expires_at` definido: comparaban
+  un `timestamptz` contra `utcnow()` naive.
+
 ## [1.69.0] - 2026-11-14
 
 **Sin migraciones.** La cabeza sigue en `047_politica_de_versiones`.

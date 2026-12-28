@@ -4,20 +4,23 @@ Endpoints para Teams y Members.
 Implementa §4 (Teams) y §5 (Members) de la spec.
 """
 
+from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user_full, get_team_rules_kafka_producer
 from app.db.session import get_db
-from app.models.team import Team, TeamInvite, TeamMember
+from app.models.team import Team, TeamInvite, TeamMember, TeamShare
 from app.models.user import User
 from app.schemas.common import DataResponse, PageMeta, PaginatedResponse
 from app.schemas.team import (
     InviteMethod,
     MyPermissionsOut,
+    ShareableUnitOut,
+    ShareStatus,
     TeamActivateRequest,
     TeamCreate,
     TeamInviteCreate,
@@ -25,11 +28,13 @@ from app.schemas.team import (
     TeamInviteOut,
     TeamInviteRevokeOut,
     TeamListItem,
-    TeamMemberCreate,
     TeamMemberOut,
     TeamMemberUpdate,
     TeamOut,
     TeamRole,
+    TeamShareCreate,
+    TeamShareOut,
+    TeamShareUpdate,
     TeamStatus,
     TeamStatusOut,
     TeamType,
@@ -46,9 +51,16 @@ from app.services.team_service import (
     TeamService,
     can_delete_team,
     can_manage_team,
+    can_suspend_team,
     get_user_permissions,
 )
-from app.utils.datetime import utcnow
+from app.services.team_share_refs import ShareRefs, resolve_share_refs
+from app.services.team_share_service import (
+    TeamShareService,
+    effective_expires_at,
+    is_effective,
+)
+from app.utils.datetime import remaining_seconds, utcnow
 
 router = APIRouter()
 
@@ -96,8 +108,76 @@ def _build_member_out(member: TeamMember, user: Optional[User] = None) -> TeamMe
         display_name=display_name,
         role=TeamRole(member.role),
         joined_at=member.joined_at,
+        expires_at=member.expires_at,
         metadata=member.member_metadata or {},
     )
+
+
+def _request_now() -> tuple[datetime, datetime]:
+    """El instante único de la petición (NEXUS-S3-BLK-01): la forma aware para
+    `accessible_refs` (como al emitir el data token) y la naive equivalente para
+    `is_effective` y `remaining_seconds`."""
+    now_aware = datetime.now(timezone.utc)
+    return now_aware, now_aware.replace(tzinfo=None)
+
+
+def _build_share_out(
+    team: Team,
+    share: TeamShare,
+    member: TeamMember,
+    now: datetime,
+    refs: Optional[ShareRefs] = None,
+) -> TeamShareOut:
+    """`now` es el instante naive UTC de la petición, compartido por todos los
+    shares de la respuesta. `refs` sale de `resolve_share_refs`; sin él los
+    cuatro campos (`unit_ref`, `device_ref`, `unit_name`, `plate`) van en null."""
+    vence = effective_expires_at(team, member, share)
+    return TeamShareOut(
+        id=share.id,
+        team_id=share.team_id,
+        member_id=share.member_id,
+        user_id=member.user_id,
+        source_type=share.source_type,
+        unit_id=share.unit_id,
+        status=share.status,
+        expires_at=share.expires_at,
+        membership_expires_at=member.expires_at,
+        effective_expires_at=vence,
+        remaining_seconds=remaining_seconds(vence, now),
+        is_effective=is_effective(team, member, share, now),
+        created_at=share.created_at,
+        updated_at=share.updated_at,
+        unit_ref=refs.unit_ref if refs else None,
+        device_ref=refs.device_ref if refs else None,
+        unit_name=refs.unit_name if refs else None,
+        plate=refs.plate if refs else None,
+    )
+
+
+def _shares_out(
+    db: Session,
+    current_user: User,
+    team: Team,
+    rows: list[tuple[TeamShare, TeamMember]],
+) -> list[TeamShareOut]:
+    """Una sola evaluación del alcance para toda la respuesta (DEC-5EEBDF).
+    Solo lectura: no hace commit, ni publica en Kafka, ni toca Valkey."""
+    now_aware, now_naive = _request_now()
+    refs = resolve_share_refs(
+        db, current_user, [(team, s, m) for s, m in rows], now_aware
+    )
+    return [_build_share_out(team, s, m, now_naive, refs.get(s.id)) for s, m in rows]
+
+
+def _share_event_payload(share: TeamShare) -> dict:
+    return {
+        "share_id": str(share.id),
+        "member_id": str(share.member_id),
+        "source_type": share.source_type,
+        "unit_id": str(share.unit_id) if share.unit_id else None,
+        "status": share.status,
+        "expires_at": share.expires_at.isoformat() if share.expires_at else None,
+    }
 
 
 def _build_visibility_rule_out(rule) -> VisibilityRuleOut:
@@ -122,6 +202,7 @@ def _build_invite_out(invite: TeamInvite) -> TeamInviteOut:
         invite_method=InviteMethod(invite.invite_method),
         invited_role=TeamRole(invite.invited_role),
         expires_at=invite.expires_at,
+        membership_expires_at=invite.membership_expires_at,
         max_uses=invite.max_uses,
         used_count=invite.used_count,
         is_active=invite.is_active,
@@ -199,7 +280,7 @@ def list_teams(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=100),
 ):
-    """Lista teams donde el usuario es miembro."""
+    """Lista teams donde el usuario tiene membresía vigente."""
     items, total = TeamService.list_user_teams(
         db,
         user_id=current_user.id,
@@ -242,19 +323,17 @@ def update_team(
 ):
     """Actualiza un team. Requiere OWNER o ADMIN."""
     team = TeamService.get_team_or_404(db, team_id)
-    member = TeamService.require_role(
-        db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES
+    member = TeamService.require_role_in_tenant(
+        db, team_id, current_user, ADMIN_OR_OWNER_ROLES
     )
 
     if not can_manage_team(TeamRole(member.role)):
-        from fastapi import HTTPException
-
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No tienes permisos para actualizar este team",
         )
 
-    team = TeamService.update_team(db, team, payload)
+    team = TeamService.update_team(db, team, payload, actor_id=current_user.id)
     _publish_team_event(kafka_producer, "TEAM_UPDATED", team, current_user.id)
 
     return DataResponse(data=_build_team_out(team))
@@ -267,11 +346,24 @@ def suspend_team(
     current_user: User = Depends(get_current_user_full),
     kafka_producer: TeamRulesKafkaProducer = Depends(get_team_rules_kafka_producer),
 ):
-    """Suspende un team. Requiere OWNER o ADMIN."""
-    team = TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    """Suspende un team. Solo OWNER (NEXUS-S3-05b2): ADMIN recibe 403.
 
-    team = TeamService.suspend_team(db, team)
+    En la misma transacción termina las membresías que no son OWNER y revoca
+    todos los shares y las invitaciones pendientes (`purge_team`). La marca se
+    comprueba antes que el rol: un usuario de otra marca recibe el mismo 403
+    de siempre (no miembro o `TENANT_MISMATCH`) y el team no cambia.
+    """
+    team = TeamService.get_team_or_404(db, team_id)
+    member = TeamService.require_role_in_tenant(
+        db, team_id, current_user, ADMIN_OR_OWNER_ROLES
+    )
+    if not can_suspend_team(TeamRole(member.role)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Solo el OWNER puede suspender el team",
+        )
+
+    team = TeamService.suspend_team(db, team, actor_id=current_user.id)
     _publish_team_event(kafka_producer, "TEAM_SUSPENDED", team, current_user.id)
 
     return DataResponse(data=TeamStatusOut(id=team.id, status=TeamStatus(team.status)))
@@ -285,12 +377,17 @@ def activate_team(
     current_user: User = Depends(get_current_user_full),
     kafka_producer: TeamRulesKafkaProducer = Depends(get_team_rules_kafka_producer),
 ):
-    """Reactiva un team suspendido o expirado. Requiere OWNER o ADMIN."""
+    """Reactiva un team suspendido o expirado. Requiere OWNER o ADMIN.
+
+    Si el team no está ACTIVE (suspendido o vencido), antes de revivirlo se
+    depura (`purge_team`): revive solo con sus OWNER, sin shares vivos ni
+    invitaciones pendientes. Activar un team ACTIVE y vigente no depura nada.
+    """
     team = TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
 
     new_expires = payload.expires_at if payload else None
-    team = TeamService.activate_team(db, team, new_expires)
+    team = TeamService.activate_team(db, team, new_expires, actor_id=current_user.id)
     _publish_team_event(kafka_producer, "TEAM_ACTIVATED", team, current_user.id)
 
     return DataResponse(data=TeamStatusOut(id=team.id, status=TeamStatus(team.status)))
@@ -305,9 +402,9 @@ def expire_team(
 ):
     """Marca un team como expirado. Solo si expires_at <= now()."""
     team = TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
 
-    team = TeamService.expire_team(db, team)
+    team = TeamService.expire_team(db, team, actor_id=current_user.id)
     _publish_team_event(kafka_producer, "TEAM_EXPIRED", team, current_user.id)
 
     return DataResponse(data=TeamStatusOut(id=team.id, status=TeamStatus(team.status)))
@@ -325,15 +422,16 @@ def delete_team(
     member = TeamService.require_membership(db, team_id, current_user.id)
 
     if not can_delete_team(TeamRole(member.role)):
-        from fastapi import HTTPException
-
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Solo el OWNER puede eliminar el team",
         )
+    TeamService.require_same_account(db, team, current_user)
 
+    TeamService.delete_team(db, team, actor_id=current_user.id)
+    # Tras el commit, como suspend/activate/expire: si el commit falla no se
+    # anuncia un borrado que no ocurrió.
     _publish_team_event(kafka_producer, "TEAM_DELETED", team, current_user.id)
-    TeamService.delete_team(db, team)
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -344,57 +442,36 @@ def list_members(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user_full),
 ):
-    """Lista miembros de un team. Requiere ser miembro."""
+    """Lista los miembros vigentes de un team (excluye membresías terminadas o
+    vencidas). Requiere ser miembro vigente."""
     TeamService.get_team_or_404(db, team_id)
     TeamService.require_membership(db, team_id, current_user.id)
 
     members = TeamService.list_members(db, team_id)
 
     user_ids = [m.user_id for m in members]
-    users = {u.id: u for u in db.query(User).filter(User.id.in_(user_ids)).all()}
+    users = (
+        {u.id: u for u in db.query(User).filter(User.id.in_(user_ids)).all()}
+        if user_ids
+        else {}
+    )
 
     data = [_build_member_out(m, users.get(m.user_id)) for m in members]
     return DataResponse(data=data)
 
 
-@router.post(
-    "/{team_id}/members",
-    response_model=DataResponse[TeamMemberOut],
-    status_code=status.HTTP_201_CREATED,
-)
-def add_member(
-    team_id: UUID,
-    payload: TeamMemberCreate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user_full),
-    kafka_producer: TeamRulesKafkaProducer = Depends(get_team_rules_kafka_producer),
-):
-    """Agrega un miembro al team. Requiere OWNER o ADMIN."""
-    team = TeamService.get_team_or_404(db, team_id)
-    actor = TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
-
-    member = TeamService.add_member(
-        db, team, payload, current_user, TeamRole(actor.role)
-    )
-
-    target_user = db.query(User).filter(User.id == member.user_id).first()
-    _publish_team_event(
-        kafka_producer,
-        "TEAM_MEMBER_ADDED",
-        team,
-        current_user.id,
-        {
-            "member_id": str(member.id),
-            "user_id": str(member.user_id),
-            "role": member.role,
-        },
-    )
-
-    return DataResponse(data=_build_member_out(member, target_user))
-
-
 @router.patch(
-    "/{team_id}/members/{member_id}", response_model=DataResponse[TeamMemberOut]
+    "/{team_id}/members/{member_id}",
+    response_model=DataResponse[TeamMemberOut],
+    responses={
+        409: {
+            "description": (
+                "Membresía vencida (`MEMBERSHIP_EXPIRED_REINVITE`): se termina con "
+                "`ended_reason='membership_expired'` y sus shares se revocan; "
+                "para volver a darle acceso se debe reinvitar."
+            )
+        }
+    },
 )
 def update_member(
     team_id: UUID,
@@ -406,12 +483,23 @@ def update_member(
 ):
     """Actualiza rol de un miembro. Requiere OWNER o ADMIN."""
     team = TeamService.get_team_or_404(db, team_id)
-    actor = TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    actor = TeamService.require_role_in_tenant(
+        db, team_id, current_user, ADMIN_OR_OWNER_ROLES
+    )
     member = TeamService.get_member_or_404(db, team_id, member_id)
 
-    member = TeamService.update_member(db, member, payload, TeamRole(actor.role))
-
+    # Ningún permiso se concede a un miembro de otra cuenta (datos previos al
+    # cierre del alta directa): solo se le puede remover.
     target_user = db.query(User).filter(User.id == member.user_id).first()
+    if target_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado"
+        )
+    TeamService.require_same_account(db, team, target_user)
+
+    member = TeamService.update_member(
+        db, member, payload, TeamRole(actor.role), actor_id=current_user.id
+    )
     _publish_team_event(
         kafka_producer,
         "TEAM_MEMBER_UPDATED",
@@ -437,8 +525,8 @@ def remove_member(
 
     is_self = member.user_id == current_user.id
     if not is_self:
-        actor = TeamService.require_role(
-            db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES
+        actor = TeamService.require_role_in_tenant(
+            db, team_id, current_user, ADMIN_OR_OWNER_ROLES
         )
         actor_role = TeamRole(actor.role)
     else:
@@ -459,6 +547,118 @@ def remove_member(
     )
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ============================================
+# Shares (NEXUS-S2-02)
+# ============================================
+
+
+@router.get("/{team_id}/shares", response_model=DataResponse[list[TeamShareOut]])
+def list_shares(
+    team_id: UUID,
+    member_id: Optional[UUID] = Query(None),
+    share_status: Optional[ShareStatus] = Query(None, alias="status"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user_full),
+):
+    """Lista lo que comparten los miembros del team. Requiere ser miembro y
+    operar desde la cuenta del team."""
+    team = TeamService.get_team_or_404(db, team_id)
+    TeamService.require_membership(db, team_id, current_user.id)
+    TeamService.require_same_account(db, team, current_user)
+
+    rows = TeamShareService.list_shares(db, team_id, member_id, share_status)
+    return DataResponse(data=_shares_out(db, current_user, team, list(rows)))
+
+
+@router.get(
+    "/{team_id}/shareable-units",
+    response_model=DataResponse[list[ShareableUnitOut]],
+)
+def list_shareable_units(
+    team_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user_full),
+):
+    """Unidades que el usuario puede compartir hoy en el team (NEXUS-S3-05e).
+
+    Cada una cumple `can_share_unit`, la misma regla del POST de shares. Team
+    ajeno, de otra marca, no miembro o membresía terminada/vencida: 404. Lista
+    vacía: 200. Solo lectura: sin commit, Kafka ni Valkey."""
+    team, _member = TeamService.require_active_member_in_tenant_or_404(
+        db, team_id, current_user
+    )
+    rows = TeamShareService.list_shareable_units(db, team, current_user)
+    return DataResponse(
+        data=[
+            ShareableUnitOut(unit_id=unit.id, name=unit.name, plate=plate)
+            for unit, plate in rows
+        ]
+    )
+
+
+@router.post(
+    "/{team_id}/members/{member_id}/shares",
+    response_model=DataResponse[TeamShareOut],
+    status_code=status.HTTP_201_CREATED,
+)
+def create_share(
+    team_id: UUID,
+    member_id: UUID,
+    payload: TeamShareCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user_full),
+    kafka_producer: TeamRulesKafkaProducer = Depends(get_team_rules_kafka_producer),
+):
+    """El propio miembro vigente declara qué comparte. Un vehículo exige ser
+    owner de la organización dueña de la unidad."""
+    team = TeamService.get_team_or_404(db, team_id)
+    TeamService.require_membership(db, team_id, current_user.id)
+    TeamService.require_same_account(db, team, current_user)
+    member = TeamService.get_member_or_404(db, team_id, member_id)
+
+    share = TeamShareService.create_share(db, team, member, payload, current_user)
+    _publish_team_event(
+        kafka_producer,
+        "TEAM_SHARE_CREATED",
+        team,
+        current_user.id,
+        _share_event_payload(share),
+    )
+    # Sobre el estado ya confirmado por el servicio; no añade commits.
+    return DataResponse(data=_shares_out(db, current_user, team, [(share, member)])[0])
+
+
+@router.patch("/{team_id}/shares/{share_id}", response_model=DataResponse[TeamShareOut])
+def update_share(
+    team_id: UUID,
+    share_id: UUID,
+    payload: TeamShareUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user_full),
+    kafka_producer: TeamRulesKafkaProducer = Depends(get_team_rules_kafka_producer),
+):
+    """Cambia estado o vigencia de un compartir. Quien comparte puede todo
+    (salvo salir de `revoked`); OWNER/ADMIN del team solo pausar o revocar."""
+    team = TeamService.get_team_or_404(db, team_id)
+    actor_member = TeamService.require_membership(db, team_id, current_user.id)
+    TeamService.require_same_account(db, team, current_user)
+    share = TeamShareService.get_share_or_404(db, team_id, share_id)
+
+    share = TeamShareService.update_share(
+        db, team, share, payload, current_user, actor_member
+    )
+    member = TeamService.get_member_or_404(db, team_id, share.member_id)
+    _publish_team_event(
+        kafka_producer,
+        "TEAM_SHARE_UPDATED",
+        team,
+        current_user.id,
+        _share_event_payload(share),
+    )
+    # Sobre el estado ya confirmado por el servicio; no añade commits.
+    return DataResponse(data=_shares_out(db, current_user, team, [(share, member)])[0])
 
 
 @router.get("/{team_id}/me", response_model=DataResponse[MyPermissionsOut])
@@ -516,7 +716,7 @@ def create_visibility_rule(
 ):
     """Crea una regla de visibilidad. Requiere OWNER o ADMIN."""
     team = TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
 
     rule = TeamService.create_visibility_rule(db, team, payload)
 
@@ -550,7 +750,7 @@ def update_visibility_rule(
 ):
     """Actualiza una regla de visibilidad. Requiere OWNER o ADMIN."""
     team = TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
     rule = TeamService.get_visibility_rule_or_404(db, team_id, rule_id)
 
     rule = TeamService.update_visibility_rule(db, rule, payload)
@@ -579,7 +779,7 @@ def activate_visibility_rule(
 ):
     """Activa una regla de visibilidad."""
     team = TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
     rule = TeamService.get_visibility_rule_or_404(db, team_id, rule_id)
 
     rule = TeamService.set_visibility_rule_active(db, rule, True)
@@ -608,7 +808,7 @@ def deactivate_visibility_rule(
 ):
     """Desactiva una regla de visibilidad."""
     team = TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
     rule = TeamService.get_visibility_rule_or_404(db, team_id, rule_id)
 
     rule = TeamService.set_visibility_rule_active(db, rule, False)
@@ -637,7 +837,7 @@ def delete_visibility_rule(
 ):
     """Elimina una regla de visibilidad."""
     team = TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
     rule = TeamService.get_visibility_rule_or_404(db, team_id, rule_id)
 
     rule_id_str = str(rule.id)
@@ -668,7 +868,9 @@ def create_invite(
 ):
     """Crea una invitación al team. Requiere OWNER o ADMIN."""
     team = TeamService.get_team_or_404(db, team_id)
-    actor = TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    actor = TeamService.require_role_in_tenant(
+        db, team_id, current_user, ADMIN_OR_OWNER_ROLES
+    )
 
     invite, plain_token = TeamInviteService.create_invite(
         db, team, payload, current_user, TeamRole(actor.role)
@@ -693,7 +895,7 @@ def list_invites(
 ):
     """Lista invitaciones de un team. Requiere OWNER o ADMIN."""
     TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
 
     invites = TeamInviteService.list_invites(db, team_id)
     return DataResponse(data=[_build_invite_out(i) for i in invites])
@@ -712,7 +914,7 @@ def revoke_invite(
 ):
     """Revoca una invitación."""
     team = TeamService.get_team_or_404(db, team_id)
-    TeamService.require_role(db, team_id, current_user.id, ADMIN_OR_OWNER_ROLES)
+    TeamService.require_role_in_tenant(db, team_id, current_user, ADMIN_OR_OWNER_ROLES)
     invite = TeamInviteService.get_invite_or_404(db, team_id, invite_id)
 
     invite = TeamInviteService.revoke_invite(db, invite)

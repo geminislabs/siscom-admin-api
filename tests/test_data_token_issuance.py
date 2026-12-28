@@ -348,6 +348,44 @@ def test_endpoint_returns_503_without_revocation_secret(
     assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
 
 
+def test_endpoint_flushes_the_viewer_pending_revocations_before_issuing(
+    monkeypatch, authenticated_client, fleet, issuer, store, test_user_data
+):
+    """NEXUS-S3-05f: la emisión ya no confía en que el `after_commit` escribió
+    la revocación. Antes de `issue_for_subject` vacía las pendientes de este
+    viewer (y solo las suyas) en una conexión propia (`bind`), no en la sesión
+    del request."""
+    import app.services.data_token_issuance as emision
+    import app.services.revocation_outbox as outbox
+
+    orden = []
+    original_vaciar = outbox.vaciar_pendientes
+    original_emitir = emision.issue_for_subject
+
+    def vaciar(*, viewer_user_id=None, ids=None, bind=None, **kwargs):
+        orden.append(("vaciar", viewer_user_id, ids, bind is not None))
+        return original_vaciar(
+            viewer_user_id=viewer_user_id, ids=ids, bind=bind, **kwargs
+        )
+
+    def emitir(*args, **kwargs):
+        orden.append(("emitir", kwargs["subject_id"]))
+        return original_emitir(*args, **kwargs)
+
+    monkeypatch.setattr(outbox, "vaciar_pendientes", vaciar)
+    monkeypatch.setattr(emision, "issue_for_subject", emitir)
+    app.dependency_overrides[get_data_token_issuer] = lambda: issuer
+    app.dependency_overrides[get_scope_store] = lambda: store
+
+    response = authenticated_client.post("/api/v1/auth/data-token")
+
+    assert response.status_code == status.HTTP_200_OK
+    assert orden == [
+        ("vaciar", test_user_data.id, None, True),
+        ("emitir", test_user_data.id),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Cruce forense: el `jti` guardado tiene que ser el firmado
 # ---------------------------------------------------------------------------

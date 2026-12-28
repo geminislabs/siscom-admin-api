@@ -128,14 +128,49 @@ def test_prefijo_del_fichero_coincide_con_el_orden(migrations):
     """
     by_rev = {rev: parent for _p, rev, parent, _s in migrations}
     rev_to_prefix = {}
+    # Única excepción, decidida por el Architect (NEXUS-S3-05b1, opción A): la
+    # 049 cuelga de la 050, que ya estaba aplicada en las bases de desarrollo.
+    # El orden real es 048 -> 050 -> 049 y lo explica la propia 049.
+    excepciones = {("049_membresias_terminadas", "050_revocation_outbox")}
     for path, rev, _parent, _s in migrations:
         prefijo = path.name.split("_", 1)[0]
         assert prefijo.isdigit(), f"{path.name}: el nombre no empieza por un numero"
         rev_to_prefix[rev] = int(prefijo)
 
     for rev, parent in by_rev.items():
-        if parent is not None:
+        if parent is not None and (rev, parent) not in excepciones:
             assert rev_to_prefix[rev] > rev_to_prefix[parent], (
                 f"{rev} (prefijo {rev_to_prefix[rev]}) desciende de {parent} "
                 f"(prefijo {rev_to_prefix[parent]}): el orden del directorio miente"
             )
+
+
+def test_la_050_cuelga_de_la_048(migrations):
+    """NEXUS-S3-05f: `050_revocation_outbox` va justo después de la 048.
+
+    Si alguien re-encadena la 050, este test lo dice antes del deploy. Lo que
+    viene después es la 049 de 05b1, que cuelga de la 050 por decisión del
+    Architect (opción A, orden real 048 -> 050 -> 049).
+    """
+    por_rev = {rev: (path, parent, src) for path, rev, parent, src in migrations}
+    assert "050_revocation_outbox" in por_rev, "falta la migración 050"
+    path, parent, src = por_rev["050_revocation_outbox"]
+
+    assert path.name == "050_revocation_outbox.py"
+    assert parent == "048_team_shares_y_vigencias"
+    # Nadie más cuelga de la 048: la 050 es su única hija.
+    hijas_048 = [r for r, (_p, padre, _s) in por_rev.items() if padre == parent]
+    assert hijas_048 == ["050_revocation_outbox"]
+    # Lo que viene después es la 049 de 05b1, su única hija.
+    hijas_050 = [
+        r for r, (_p, padre, _s) in por_rev.items() if padre == "050_revocation_outbox"
+    ]
+    assert hijas_050 == ["049_membresias_terminadas"]
+
+    assert "CREATE TABLE IF NOT EXISTS public.revocation_outbox" in src
+    assert "ix_revocation_outbox_viewer_user_id" in src
+    downgrade = re.search(r"def downgrade\(\).*?(?=\ndef |\Z)", src, re.S).group(0)
+    assert "DROP TABLE IF EXISTS public.revocation_outbox" in downgrade
+    assert "DROP INDEX IF EXISTS public.ix_revocation_outbox_viewer_user_id" in (
+        downgrade
+    )

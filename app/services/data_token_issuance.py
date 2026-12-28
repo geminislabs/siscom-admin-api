@@ -80,7 +80,9 @@ def issue_for_subject(
     """
     moment = now or datetime.now(timezone.utc)
 
-    refs = accessible_refs(db, subject)
+    # La vigencia de lo compartido se evalúa en el mismo instante en que se
+    # firma el token: un share que vence justo ahora no entra en su alcance.
+    refs = accessible_refs(db, subject, now=moment)
     expires_at = compute_expiry(
         moment, next_scope_boundary=next_scope_boundary(db, subject)
     )
@@ -90,6 +92,20 @@ def issue_for_subject(
     jti = uuid4()
     scope_ref = uuid4()
     ttl_seconds = int((expires_at - moment).total_seconds())
+
+    # El ref se apunta en Postgres (051) antes de materializarlo en Valkey:
+    # si Valkey se reinicia y pierde `dt:owner`, el vaciado del outbox aún
+    # sabe qué refs marcar como `:revoked`. Solo escribe en la base; la
+    # revocación en Valkey sigue siendo cosa de `vaciar_pendientes`.
+    from app.services.revocation_outbox import registrar_scope_ref
+
+    registrar_scope_ref(
+        viewer_user_id=subject_id,
+        scope_ref=scope_ref,
+        expires_at=expires_at
+        + timedelta(seconds=settings.VALKEY_SCOPE_TTL_MARGIN_SECONDS),
+        bind=db.get_bind(),
+    )
     store.write_scope(
         scope_ref,
         subject_id=subject_id,
