@@ -7,13 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-**Con migración.** La cabeza pasa de `047_politica_de_versiones` a
-`048_team_shares_y_vigencias` (aditiva: dos columnas nulas y una tabla nueva, sin backfill).
+## [1.70.0] - 2026-12-28
 
-**Rollback.** Basta redesplegar la imagen anterior, porque el código viejo ignora las columnas y
-la tabla nuevas. Para revertir también el esquema, corre `alembic downgrade
-047_politica_de_versiones` **antes** de desplegar el tag anterior. Eso borra
-`team.team_shares` y las caducidades de las membresías.
+**Con migraciones.** La cabeza pasa de `047_politica_de_versiones` a `051_data_token_scope_refs`.
+Se aplican en este orden (la cadena es así a propósito): `048_team_shares_y_vigencias`,
+`050_revocation_outbox`, `049_membresias_terminadas` y `051_data_token_scope_refs`. Todas son
+aditivas salvo una cosa: la `049` **quita la restricción** `uq_team_member` (UNIQUE
+`(team_id, user_id)`) y la sustituye por el índice parcial `uq_team_members_active`.
+
+**Rollback.**
+
+1. **Casi siempre basta revertir la imagen** (`v1.69.0`). El código anterior convive con el esquema
+   nuevo. El deploy ya revierte la imagen solo si el contenedor no levanta. Una salvedad: `v1.69.0`
+   no conoce `ended_at`, así que mientras corra, las membresías terminadas con `v1.70.0` le
+   aparecen como vigentes.
+2. **Solo si hace falta revertir también el esquema**, y **antes** de desplegar el tag anterior:
+   `alembic downgrade 047_politica_de_versiones`. Borra `team.team_shares`,
+   `public.revocation_outbox`, `public.data_token_scope_refs` y las columnas nuevas de
+   `team.members` / `team.invites`. El downgrade de la `049` es **condicional**: aborta si ya hay
+   membresías terminadas o pares `(team_id, user_id)` repetidos, porque recrear `uq_team_member`
+   las volvería vigentes o fallaría. Pasado ese punto, la respuesta es restaurar respaldo.
 
 ### Removed
 
@@ -62,11 +75,33 @@ la tabla nuevas. Para revertir también el esquema, corre `alembic downgrade
   firma). Lo propio gana siempre: una unidad que el usuario ya ve conserva `access: full`
   y su ventana. Lo que no es compartido se escribe byte a byte igual que antes (`access`
   ausente equivale a `full`). Sin migración.
+- Regla única de «quién puede compartir» (NEXUS-S3-05e): `GET /teams/{id}/shareable-units` y
+  `can_share_unit`. Solo comparte el OWNER de la organización dueña del vehículo, dentro de la
+  cuenta del team.
+- Revocación inmediata de lo compartido (NEXUS-S3-05a, 05b2, 05b3, 05f): pausar, revocar o acortar
+  un share, terminar una membresía, suspender o vencer un team, y perder el derecho sobre el
+  vehículo (baja, cambio de organización, dejar de ser OWNER) escriben la marca
+  `dt:scope:<ref>:revoked` en Valkey. Pasa por un outbox transaccional
+  (`public.revocation_outbox`, migración `050`) que se vacía tras el commit y al arrancar.
+- Las membresías se terminan, no se borran (NEXUS-S3-05b1, migración `049`): `ended_at` y
+  `ended_reason` en `team.members`, para poder responder quién pudo ver qué y cuándo. Borrar
+  físicamente una unidad con shares falla (`ON DELETE RESTRICT`); las unidades se dan de baja con
+  `deleted_at`. Suspender un team es solo del OWNER y deja únicamente a los propietarios.
+- `public.data_token_scope_refs` (migración `051`): la emisión del data token registra cada
+  `scope_ref` en Postgres, para que una revocación pendiente no se pierda si Valkey se reinicia.
+- Los shares de vehículo traen `unit_ref`, `device_ref`, `unit_name` y `plate`
+  (NEXUS-S3-BLK-01), solo para lo que el data token del usuario ya alcanza.
+- Stack local con data token exigido y guion E2E del corte (HTTP 401 y WS 1008, también con
+  Valkey caído) en `local-stack/` (NEXUS-S3-01, S3-05c).
+- Trazabilidad del aviso de privacidad de Teams contra el código en
+  `docs/legal/teams-aviso-trazabilidad.md` (NEXUS-S3-10).
 
 ### Fixed
 
 - `POST /teams/{id}/expire` y `/activate` respondían 500 con `expires_at` definido: comparaban
   un `timestamptz` contra `utcnow()` naive.
+- Reasignar el GPS de una unidad compartida no cortaba el acceso de quien la recibía
+  (NEXUS-S3-BLK-02). Ahora revoca en el mismo commit.
 
 ## [1.69.0] - 2026-11-14
 
