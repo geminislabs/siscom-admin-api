@@ -8,6 +8,7 @@ a través de la API de KORE Wireless (SuperSIM).
 import logging
 from dataclasses import dataclass
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -51,6 +52,51 @@ class KoreSmsError(KoreServiceError):
     """Error al enviar SMS a través de KORE."""
 
     pass
+
+
+# Host del proveedor que aparece en los comandos ya guardados. Se suma a los
+# hosts de KORE_API y KORE_API_SMS por si alguna de esas variables llega vacía.
+_HOSTS_PROVEEDOR = frozenset({"supersim.api.korewireless.com"})
+
+
+def hosts_de_sincronizacion_permitidos() -> frozenset[str]:
+    """Hosts a los que se permite consultar el estado de un comando."""
+    hosts = set(_HOSTS_PROVEEDOR)
+    for url in (settings.KORE_API, settings.KORE_API_SMS):
+        if not url:
+            continue
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            continue
+        if host:
+            hosts.add(host.lower())
+    return frozenset(hosts)
+
+
+def url_de_sincronizacion_valida(url: Any) -> bool:
+    """Indica si `url` sirve para consultar el estado de un comando.
+
+    Solo vale una URL https, sin usuario ni contraseña, en el puerto estándar
+    y cuyo host coincide exactamente con uno de los del proveedor.
+    """
+    if not isinstance(url, str) or not url:
+        return False
+    if any(c.isspace() for c in url) or "\\" in url:
+        return False
+    try:
+        partes = urlsplit(url)
+        puerto = partes.port
+    except ValueError:
+        return False
+    if partes.scheme != "https":
+        return False
+    if partes.username is not None or partes.password is not None:
+        return False
+    if puerto not in (None, 443):
+        return False
+    host = (partes.hostname or "").lower()
+    return host in hosts_de_sincronizacion_permitidos()
 
 
 class KoreService:

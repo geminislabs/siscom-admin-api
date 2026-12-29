@@ -34,7 +34,12 @@ from app.services.identity import (
     ErrorDeIdentidad,
     IdentityProvider,
 )
-from app.services.kore import KoreAuthError, KoreSmsError, kore_service
+from app.services.kore import (
+    KoreAuthError,
+    KoreSmsError,
+    kore_service,
+    url_de_sincronizacion_valida,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -415,6 +420,16 @@ async def sync_user_command(
             detail=t("commands.missing_sid_or_url", locale),
         )
 
+    if not url_de_sincronizacion_valida(url):
+        logger.warning(
+            "user_commands.sync_url_rejected",
+            extra={"command_id": str(command_id)},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=t("commands.invalid_sync_url", locale),
+        )
+
     sync_response: Optional[dict[str, Any]] = None
     sync_error: Optional[str] = None
 
@@ -427,7 +442,7 @@ async def sync_user_command(
             "Authorization": f"Bearer {access_token}",
         }
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
             response = await client.get(url, headers=headers)
 
             if response.status_code == 401:

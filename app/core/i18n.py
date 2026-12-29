@@ -435,6 +435,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "es": "El kore_response no contiene 'sid' o 'url'",
         "en": "kore_response does not contain 'sid' or 'url'",
     },
+    "commands.invalid_sync_url": {
+        "es": "La URL de sincronización del comando no es válida",
+        "en": "The command's synchronization URL is not valid",
+    },
+    "commands.reserved_metadata_keys": {
+        "es": "command_metadata contiene claves que asigna el servidor: {claves}",
+        "en": "command_metadata contains keys assigned by the server: {claves}",
+    },
     # ------------------------------------------------------------------
     # app/api/v1/endpoints/alert_rules.py
     # ------------------------------------------------------------------
