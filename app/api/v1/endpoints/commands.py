@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import (
     AuthResult,
-    get_auth_cognito_or_paseto,
+    get_auth_solo_servicio,
     get_request_locale,
 )
 from app.core.i18n import t
@@ -23,16 +23,34 @@ from app.schemas.command import (
     CommandResponse,
     CommandSyncOut,
 )
-from app.services.kore import KoreAuthError, KoreSmsError, kore_service
+from app.services.kore import (
+    KoreAuthError,
+    KoreSmsError,
+    kore_service,
+    url_de_sincronizacion_valida,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Dependencia para autenticación dual (Cognito o PASETO)
-get_auth_for_commands = get_auth_cognito_or_paseto(
+# Solo GAC usa estas rutas, con su token PASETO de servicio. Las apps mandan
+# comandos por /user-commands, que valida la organización del usuario.
+get_auth_for_commands = get_auth_solo_servicio(
     required_service="gac",
     required_role="GAC_ADMIN",
+)
+
+# Claves de command_metadata que escribe el servidor; el cliente no las envía.
+_CLAVES_DEL_SERVIDOR = frozenset(
+    {
+        "kore_response",
+        "kore_sim_id",
+        "kore_error",
+        "sync_response",
+        "sync_error",
+        "source_id",
+    }
 )
 
 
@@ -47,8 +65,7 @@ async def create_command(
     Crea un nuevo comando para enviar a un dispositivo.
 
     **Autenticación:**
-    - Token de Cognito: Usuario autenticado del sistema
-    - Token PASETO: Requiere service="gac" y role="GAC_ADMIN"
+    - Solo token PASETO de servicio: service="gac" y role="GAC_ADMIN"
 
     **Parámetros:**
     - `command`: El comando a enviar al dispositivo
@@ -65,6 +82,19 @@ async def create_command(
     - `command_id`: UUID del comando creado
     - `status`: Estado del comando ('pending', 'sent', o 'failed')
     """
+    claves_reservadas = sorted(
+        _CLAVES_DEL_SERVIDOR.intersection(command_in.command_metadata or {})
+    )
+    if claves_reservadas:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=t(
+                "commands.reserved_metadata_keys",
+                locale,
+                claves=", ".join(claves_reservadas),
+            ),
+        )
+
     # Verificar que el dispositivo existe
     device = db.query(Device).filter(Device.device_id == command_in.device_id).first()
     if not device:
@@ -73,27 +103,12 @@ async def create_command(
             detail=t("commands.device_not_found", locale),
         )
 
-    # Obtener email según el tipo de autenticación
-    # Para Cognito: obtener email del payload del token
-    # Para PASETO: obtener email del payload
-    request_user_email: str
     request_user_id = None
-
-    if auth.auth_type == "cognito":
-        # Obtener email del token Cognito
-        request_user_email = auth.payload.get("email")
-        request_user_id = auth.user_id
-        if not request_user_email:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=t("commands.cognito_token_missing_email", locale),
-            )
-    else:  # paseto
-        request_user_email = auth.payload.get("email")
-        if not request_user_email:
-            # Tokens generados antes de incluir email usan el nombre del servicio como fallback
-            service = auth.payload.get("service", "unknown")
-            request_user_email = f"{service}@internal"
+    request_user_email = auth.payload.get("email")
+    if not request_user_email:
+        # Tokens generados antes de incluir email usan el nombre del servicio como fallback
+        service = auth.payload.get("service", "unknown")
+        request_user_email = f"{service}@internal"
 
     # Crear el comando
     command = Command(
@@ -201,8 +216,7 @@ def get_commands_by_device(
     Obtiene todos los comandos enviados a un dispositivo específico.
 
     **Autenticación:**
-    - Token de Cognito: Usuario autenticado del sistema
-    - Token PASETO: Requiere service="gac" y role="GAC_ADMIN"
+    - Solo token PASETO de servicio: service="gac" y role="GAC_ADMIN"
 
     **Parámetros:**
     - `device_id`: ID del dispositivo
@@ -274,8 +288,7 @@ def get_command(
     Obtiene el detalle de un comando específico por su ID.
 
     **Autenticación:**
-    - Token de Cognito: Usuario autenticado del sistema
-    - Token PASETO: Requiere service="gac" y role="GAC_ADMIN"
+    - Solo token PASETO de servicio: service="gac" y role="GAC_ADMIN"
 
     **Parámetros:**
     - `command_id`: UUID del comando
@@ -317,8 +330,7 @@ async def sync_command(
     Sincroniza el estado de un comando con KORE.
 
     **Autenticación:**
-    - Token de Cognito: Usuario autenticado del sistema
-    - Token PASETO: Requiere service="gac" y role="GAC_ADMIN"
+    - Solo token PASETO de servicio: service="gac" y role="GAC_ADMIN"
 
     **Parámetros:**
     - `command_id`: UUID del comando a sincronizar
@@ -372,9 +384,17 @@ async def sync_command(
             detail=t("commands.missing_sid_or_url", locale),
         )
 
-    logger.info(
-        f"[COMMANDS SYNC] Sincronizando comando {command_id}, sid={sid}, url={url}"
-    )
+    if not url_de_sincronizacion_valida(url):
+        logger.warning(
+            "[COMMANDS SYNC] URL de sincronización rechazada para el comando %s",
+            command_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=t("commands.invalid_sync_url", locale),
+        )
+
+    logger.info(f"[COMMANDS SYNC] Sincronizando comando {command_id}, sid={sid}")
 
     # 2.3 Loguearse en KORE (solo si no hay sesión activa)
     sync_response: Optional[dict[str, Any]] = None
@@ -393,7 +413,7 @@ async def sync_command(
             "Authorization": f"Bearer {access_token}",
         }
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
             response = await client.get(url, headers=headers)
 
             # Si el token expiró (401), re-autenticar e intentar de nuevo
