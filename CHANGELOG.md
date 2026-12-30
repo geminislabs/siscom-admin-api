@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.70.1] - 2026-12-29
+
+**Sin migraciones.** La cabeza sigue en `051_data_token_scope_refs`.
+
+**Rollback.** Redesplegar `v1.70.0`. No toca el esquema.
+
+### Fixed
+
+- `/commands` acepta solo token de servicio con rol `GAC_ADMIN`; las apps siguen usando
+  `/user-commands`. Al crear un comando se rechazan las claves de `command_metadata` que asigna el
+  servidor.
+- La sincronización de comandos (`/commands` y `/user-commands`) valida la URL de destino y no
+  sigue redirecciones.
+
 ## [1.70.0] - 2026-12-28
 
 **Con migraciones.** La cabeza pasa de `047_politica_de_versiones` a `051_data_token_scope_refs`.
